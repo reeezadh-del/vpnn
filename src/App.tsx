@@ -1,5 +1,9 @@
 import { useCallback, useEffect, useState } from 'react';
-import { decryptVaultString, encryptVaultString } from './utils/crypto';
+import {
+  decryptLegacyVaultStringV1,
+  decryptVaultString,
+  encryptVaultString,
+} from './utils/crypto';
 
 type VpnStatus = 'checking' | 'connected' | 'disconnected';
 
@@ -13,7 +17,8 @@ interface IpInfo {
   country: string | null;
 }
 
-const LAST_IP_CIPHER_KEY = 'dh-last-vpn-ip-enc-v1';
+const LAST_IP_PQ_KEY = 'dh-last-vpn-ip-pq-v2';
+const LEGACY_CIPHER_V1_KEY = 'dh-last-vpn-ip-enc-v1';
 const LEGACY_PLAINTEXT_KEY = 'dh-last-vpn-ip';
 
 const IPV4_REGEX =
@@ -90,12 +95,30 @@ export default function App() {
       try {
         // Purge any legacy unencrypted storage key
         localStorage.removeItem(LEGACY_PLAINTEXT_KEY);
-        const cipher = localStorage.getItem(LAST_IP_CIPHER_KEY);
-        if (!cipher) return;
-        const plain = await decryptVaultString(cipher);
-        const validIp = sanitizeIp(plain);
-        if (active && validIp) {
-          setPreviousIp(validIp);
+
+        const pqCipher = localStorage.getItem(LAST_IP_PQ_KEY);
+        if (pqCipher) {
+          const plain = await decryptVaultString(pqCipher);
+          const validIp = sanitizeIp(plain);
+          if (active && validIp) {
+            setPreviousIp(validIp);
+            return;
+          }
+        }
+
+        // Migrate legacy v1 AES-GCM ciphertext once into pqv2 ML-KEM-1024 + ML-DSA-87 vault
+        const legacyCipher = localStorage.getItem(LEGACY_CIPHER_V1_KEY);
+        if (legacyCipher) {
+          const legacyPlain = await decryptLegacyVaultStringV1(legacyCipher);
+          const validLegacyIp = sanitizeIp(legacyPlain);
+          if (validLegacyIp) {
+            if (active) setPreviousIp(validLegacyIp);
+            const upgraded = await encryptVaultString(validLegacyIp);
+            if (upgraded) {
+              localStorage.setItem(LAST_IP_PQ_KEY, upgraded);
+              localStorage.removeItem(LEGACY_CIPHER_V1_KEY);
+            }
+          }
         }
       } catch {
         // Ignore storage errors
@@ -110,7 +133,8 @@ export default function App() {
     try {
       const cipher = await encryptVaultString(ip);
       if (cipher) {
-        localStorage.setItem(LAST_IP_CIPHER_KEY, cipher);
+        localStorage.setItem(LAST_IP_PQ_KEY, cipher);
+        localStorage.removeItem(LEGACY_CIPHER_V1_KEY);
       }
     } catch {
       // Ignore storage errors

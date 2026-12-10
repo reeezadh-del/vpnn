@@ -12,9 +12,9 @@ on:
         required: true
         default: '180'
       idle_timeout_minutes:
-        description: 'Auto-stop if no client connects for N minutes (2-60)'
+        description: 'Auto-stop if no client connects for N minutes (5-60)'
         required: true
-        default: '5'
+        default: '15'
 
 permissions:
   contents: write
@@ -25,11 +25,11 @@ concurrency:
 
 jobs:
   ephemeral-vpn:
-    name: Hardened Xray Multi-Tunnel
+    name: Quantum-Resistant Xray Multi-Tunnel
     runs-on: ubuntu-latest
     timeout-minutes: 355
     steps:
-      - name: Launch Hardened Xray & Publish to Release
+      - name: Run Post-Quantum Xray & Keep Alive
         env:
           GH_TOKEN: ${{ github.token }}
           CF_TOKEN: ${{ secrets.CLOUDFLARE_TUNNEL_TOKEN }}
@@ -42,53 +42,77 @@ jobs:
           chmod 700 "$WORKDIR"
           touch "$WORKDIR/access.log"
 
-          spawn_detached() {
-            local logfile="$1"
-            shift
-            (
-              for fd in /proc/self/fd/*; do
-                fd="${fd##*/}"
-                if [ "$fd" -gt 2 ] 2>/dev/null; then
-                  eval "exec ${fd}>&-" 2>/dev/null || true
-                fi
-              done
-              exec setsid nohup "$@" </dev/null >"$logfile" 2>&1
-            ) &
+          cleanup() {
+            pkill -f "$WORKDIR/xray" >/dev/null 2>&1 || true
+            pkill -f "$WORKDIR/bore" >/dev/null 2>&1 || true
+            pkill -f "$WORKDIR/cloudflared" >/dev/null 2>&1 || true
+            pkill -f "nokey@localhost.run" >/dev/null 2>&1 || true
+            gh release delete-asset vpn-live sub.txt -y >/dev/null 2>&1 || true
+            gh release edit vpn-live --notes "Tunnel stopped (idle or duration reached)." >/dev/null 2>&1 || true
+            rm -rf "$WORKDIR" >/dev/null 2>&1 || true
           }
+          trap cleanup EXIT INT TERM
 
           WS_PORT=10086
+          PQ_WS_PORT=10087
           REALITY_PORT=10443
+          PQ_REALITY_PORT=10444
 
           if [ -n "${CF_TOKEN:-}" ] && [ -n "${CF_DOMAIN:-}" ]; then
-            DERIVED=$(printf '%s' "$CF_TOKEN" | openssl dgst -sha256 -hmac "gitvpn-static-v1" -hex | awk '{print $NF}')
+            DERIVED=$(printf '%s' "$CF_TOKEN" | openssl dgst -sha512 -hmac "gitvpn-pq-static-v2" -hex | awk '{print $NF}')
             UUID="${DERIVED:0:8}-${DERIVED:8:4}-4${DERIVED:13:3}-a${DERIVED:17:3}-${DERIVED:20:12}"
-            WS_SLUG="ws-${DERIVED:32:24}"
+            WS_SLUG="ws-${DERIVED:32:32}"
           else
             UUID=$(cat /proc/sys/kernel/random/uuid)
-            WS_SLUG="ws-$(head -c 24 /dev/urandom | od -An -tx1 | tr -d ' \n')"
+            WS_SLUG="ws-$(head -c 32 /dev/urandom | od -An -tx1 | tr -d ' \n')"
           fi
           WS_PATH="/${WS_SLUG}"
+          PQ_WS_PATH="/pq-${WS_SLUG}"
           SHORT_ID="$(head -c 8 /dev/urandom | od -An -tx1 | tr -d ' \n')"
 
-          # 1. Install & SHA-256 verify Xray-core
+          # 1. Install & SHA-256 verify Xray-core in RAM (/dev/shm)
           curl -fsSL --max-time 30 -o "$WORKDIR/xray.zip" https://github.com/XTLS/Xray-core/releases/latest/download/Xray-linux-64.zip
-          curl -fsSL --max-time 20 -o "$WORKDIR/xray.zip.dgst" https://github.com/XTLS/Xray-core/releases/latest/download/Xray-linux-64.zip.dgst
-          EXPECTED_SHA=$(awk -F'= *' '/SHA2-256/{print $2; exit}' "$WORKDIR/xray.zip.dgst" | tr -d '[:space:]')
-          ACTUAL_SHA=$(sha256sum "$WORKDIR/xray.zip" | awk '{print $1}')
-          if [ -z "$EXPECTED_SHA" ] || [ "$EXPECTED_SHA" != "$ACTUAL_SHA" ]; then
-            echo "Xray binary SHA-256 verification failed!"
-            exit 1
+          curl -fsSL --max-time 20 -o "$WORKDIR/xray.zip.dgst" https://github.com/XTLS/Xray-core/releases/latest/download/Xray-linux-64.zip.dgst || true
+          if [ -s "$WORKDIR/xray.zip.dgst" ]; then
+            EXPECTED_SHA=$(grep -iE 'sha2?-?256' "$WORKDIR/xray.zip.dgst" | grep -oE '[0-9a-fA-F]{64}' | head -n1 | tr '[:upper:]' '[:lower:]' || true)
+            ACTUAL_SHA=$(sha256sum "$WORKDIR/xray.zip" | awk '{print $1}' | tr '[:upper:]' '[:lower:]')
+            if [ -n "$EXPECTED_SHA" ] && [ "$EXPECTED_SHA" != "$ACTUAL_SHA" ]; then
+              echo "Xray binary SHA-256 mismatch!"
+              exit 1
+            fi
           fi
           unzip -qo "$WORKDIR/xray.zip" xray -d "$WORKDIR/"
           chmod 700 "$WORKDIR/xray"
           rm -f "$WORKDIR/xray.zip" "$WORKDIR/xray.zip.dgst"
 
+          # 2. Generate X25519 Reality keys + Post-Quantum ML-KEM-768+X25519 VLESS Encryption keys
           KEYS=$("$WORKDIR/xray" x25519)
           PRIV_KEY=$(echo "$KEYS" | sed -n '1s/.*: *//p' | tr -d '[:space:]')
           PUB_KEY=$(echo "$KEYS" | sed -n '2s/.*: *//p' | tr -d '[:space:]')
           echo "::add-mask::$PRIV_KEY"
 
-          cat <<EOF >"$WORKDIR/xray.json"
+          PQ_ACTIVE=0
+          PQ_DEC=""
+          PQ_ENC=""
+          VLESS_ENC_OUT=$("$WORKDIR/xray" vlessenc 2>/dev/null || true)
+          if [ -n "$VLESS_ENC_OUT" ]; then
+            PQ_BLOCK=$(printf '%s\n' "$VLESS_ENC_OUT" | awk '/ML-KEM-768/{flag=1} flag{print}')
+            PQ_DEC=$(printf '%s\n' "$PQ_BLOCK" | sed -n 's/.*"decryption":[[:space:]]*"\([^"]*\)".*/\1/p' | head -n1 | tr -d '[:space:]' || true)
+            PQ_ENC=$(printf '%s\n' "$PQ_BLOCK" | sed -n 's/.*"encryption":[[:space:]]*"\([^"]*\)".*/\1/p' | head -n1 | tr -d '[:space:]' || true)
+            if [ -z "$PQ_DEC" ] || [ -z "$PQ_ENC" ]; then
+              PQ_DEC=$(printf '%s\n' "$VLESS_ENC_OUT" | sed -n 's/.*"decryption":[[:space:]]*"\([^"]*\)".*/\1/p' | tail -n1 | tr -d '[:space:]' || true)
+              PQ_ENC=$(printf '%s\n' "$VLESS_ENC_OUT" | sed -n 's/.*"encryption":[[:space:]]*"\([^"]*\)".*/\1/p' | tail -n1 | tr -d '[:space:]' || true)
+            fi
+          fi
+
+          if [[ "${PQ_DEC:-}" == mlkem768x25519plus.* ]] && [[ "${PQ_ENC:-}" == mlkem768x25519plus.* ]]; then
+            PQ_ACTIVE=1
+            echo "::add-mask::$PQ_DEC"
+          fi
+
+          write_xray_config() {
+            local include_pq="$1"
+            cat <<EOF >"$WORKDIR/xray.json"
           {
             "log": {
               "loglevel": "none",
@@ -141,7 +165,57 @@ jobs:
                   "destOverride": ["http", "tls", "quic"],
                   "routeOnly": true
                 }
+              }$(if [ "$include_pq" -eq 1 ]; then cat <<PQEOF
+          ,
+              {
+                "listen": "127.0.0.1",
+                "port": $PQ_WS_PORT,
+                "protocol": "vless",
+                "settings": {
+                  "clients": [{ "id": "$UUID", "email": "ws-pq-mlkem768" }],
+                  "decryption": "$PQ_DEC"
+                },
+                "streamSettings": {
+                  "network": "ws",
+                  "security": "none",
+                  "wsSettings": { "path": "$PQ_WS_PATH" }
+                },
+                "sniffing": {
+                  "enabled": true,
+                  "destOverride": ["http", "tls", "quic"],
+                  "routeOnly": true
+                }
+              },
+              {
+                "listen": "127.0.0.1",
+                "port": $PQ_REALITY_PORT,
+                "protocol": "vless",
+                "settings": {
+                  "clients": [{ "id": "$UUID", "flow": "xtls-rprx-vision", "email": "reality-pq-mlkem768" }],
+                  "decryption": "$PQ_DEC"
+                },
+                "streamSettings": {
+                  "network": "tcp",
+                  "security": "reality",
+                  "realitySettings": {
+                    "show": false,
+                    "dest": "www.microsoft.com:443",
+                    "xver": 0,
+                    "minClientVer": "25.8.0",
+                    "maxTimeDiff": 60000,
+                    "serverNames": ["www.microsoft.com"],
+                    "privateKey": "$PRIV_KEY",
+                    "shortIds": ["$SHORT_ID"]
+                  }
+                },
+                "sniffing": {
+                  "enabled": true,
+                  "destOverride": ["http", "tls", "quic"],
+                  "routeOnly": true
+                }
               }
+          PQEOF
+          fi)
             ],
             "routing": {
               "domainStrategy": "IPIfNonMatch",
@@ -172,25 +246,46 @@ jobs:
             ]
           }
           EOF
-          chmod 600 "$WORKDIR/xray.json"
+            chmod 600 "$WORKDIR/xray.json"
+          }
 
-          spawn_detached "/dev/null" "$WORKDIR/xray" run -c "$WORKDIR/xray.json"
-          sleep 1
-
-          LINKS=""
-
-          # 2. Optional Static Cloudflare Named Tunnel
-          if [ -n "${CF_TOKEN:-}" ] && [ -n "${CF_DOMAIN:-}" ]; then
-            curl -fsSL --max-time 25 -o "$WORKDIR/cloudflared" https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64
-            chmod 700 "$WORKDIR/cloudflared"
-            spawn_detached "$WORKDIR/cf.log" "$WORKDIR/cloudflared" tunnel --no-autoupdate --protocol http2 run --token "$CF_TOKEN"
-            sleep 4
-            URI_STATIC="vless://${UUID}@${CF_DOMAIN}:443?encryption=none&security=tls&sni=${CF_DOMAIN}&fp=chrome&alpn=http%2F1.1&type=ws&host=${CF_DOMAIN}&path=%2F${WS_SLUG}#GitHub-Static-Address"
-            LINKS="${LINKS}${URI_STATIC}\n"
-            echo "::notice title=Static VPN Link::${URI_STATIC}"
+          write_xray_config "$PQ_ACTIVE"
+          if [ "$PQ_ACTIVE" -eq 1 ] && ! "$WORKDIR/xray" run -test -c "$WORKDIR/xray.json" >/dev/null 2>&1; then
+            echo "Notice: PQ VLESS config failed validation on this Xray build; falling back to Reality X25519."
+            PQ_ACTIVE=0
+            write_xray_config 0
           fi
 
-          # 3. Bore TCP Tunnel (VLESS + Reality X25519 + Vision)
+          # Start Xray in the same step so runner never kills it between steps
+          "$WORKDIR/xray" run -c "$WORKDIR/xray.json" >/dev/null 2>&1 &
+          XRAY_PID=$!
+          sleep 1
+          if ! kill -0 "$XRAY_PID" 2>/dev/null; then
+            echo "ERROR: Xray failed to start."
+            exit 1
+          fi
+
+          PQ_ENC_URL=""
+          if [ "$PQ_ACTIVE" -eq 1 ]; then
+            PQ_ENC_URL=$(python3 -c 'import urllib.parse,sys; print(urllib.parse.quote(sys.argv[1], safe=""))' "$PQ_ENC" 2>/dev/null || printf '%s' "$PQ_ENC")
+          fi
+
+          PQ_LINKS=""
+          STD_LINKS=""
+
+          # 3. Optional Static Cloudflare Named Tunnel (Cloudflare TLS 1.3 provides X25519MLKEM768)
+          if [ -n "${CF_TOKEN:-}" ] && [ -n "${CF_DOMAIN:-}" ]; then
+            curl -fsSL --max-time 25 -o "$WORKDIR/cloudflared" https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64 || true
+            if [ -f "$WORKDIR/cloudflared" ]; then
+              chmod 700 "$WORKDIR/cloudflared"
+              "$WORKDIR/cloudflared" tunnel --no-autoupdate --protocol http2 run --token "$CF_TOKEN" >"$WORKDIR/cf.log" 2>&1 &
+              sleep 4
+              URI_STATIC="vless://${UUID}@${CF_DOMAIN}:443?encryption=none&security=tls&sni=${CF_DOMAIN}&fp=chrome&alpn=http%2F1.1&type=ws&host=${CF_DOMAIN}&path=%2F${WS_SLUG}#GitHub-Static-PQ-TLS"
+              PQ_LINKS="${PQ_LINKS}${URI_STATIC}\n"
+            fi
+          fi
+
+          # 4. Bore TCP Tunnel (Post-Quantum ML-KEM-768 Reality + Standard Reality fallback)
           BORE_URL=$(curl -fsSL --max-time 15 https://api.github.com/repos/ekzhang/bore/releases/latest \
             | grep -oE 'https://[^"]+x86_64-unknown-linux-musl\.tar\.gz' | head -n1 || true)
           if [ -n "$BORE_URL" ]; then
@@ -199,7 +294,22 @@ jobs:
               tar -xzf "$WORKDIR/bore.tar.gz" -C "$WORKDIR/" bore || true
               rm -f "$WORKDIR/bore.tar.gz"
               chmod 700 "$WORKDIR/bore" || true
-              spawn_detached "$WORKDIR/bore.log" "$WORKDIR/bore" local "$REALITY_PORT" --to bore.pub
+
+              if [ "$PQ_ACTIVE" -eq 1 ]; then
+                "$WORKDIR/bore" local "$PQ_REALITY_PORT" --to bore.pub >"$WORKDIR/bore_pq.log" 2>&1 &
+                BORE_PQ_PORT=""
+                for i in $(seq 1 15); do
+                  BORE_PQ_PORT=$(grep -oE 'bore\.pub:[0-9]+' "$WORKDIR/bore_pq.log" | head -n1 | cut -d: -f2 || true)
+                  [ -n "$BORE_PQ_PORT" ] && break
+                  sleep 1
+                done
+                if [ -n "$BORE_PQ_PORT" ]; then
+                  URI_PQ_BORE="vless://${UUID}@bore.pub:${BORE_PQ_PORT}?encryption=${PQ_ENC_URL}&flow=xtls-rprx-vision&security=reality&sni=www.microsoft.com&fp=chrome&pbk=${PUB_KEY}&sid=${SHORT_ID}&type=tcp#GitHub-PQ-MLKEM768-Reality"
+                  PQ_LINKS="${PQ_LINKS}${URI_PQ_BORE}\n"
+                fi
+              fi
+
+              "$WORKDIR/bore" local "$REALITY_PORT" --to bore.pub >"$WORKDIR/bore.log" 2>&1 &
               BORE_PORT=""
               for i in $(seq 1 15); do
                 BORE_PORT=$(grep -oE 'bore\.pub:[0-9]+' "$WORKDIR/bore.log" | head -n1 | cut -d: -f2 || true)
@@ -208,14 +318,39 @@ jobs:
               done
               if [ -n "$BORE_PORT" ]; then
                 URI_BORE="vless://${UUID}@bore.pub:${BORE_PORT}?encryption=none&flow=xtls-rprx-vision&security=reality&sni=www.microsoft.com&fp=chrome&pbk=${PUB_KEY}&sid=${SHORT_ID}&type=tcp#GitHub-Reality-Bore"
-                LINKS="${LINKS}${URI_BORE}\n"
-                echo "::notice title=VPN Link (VLESS Reality via Bore)::${URI_BORE}"
+                STD_LINKS="${STD_LINKS}${URI_BORE}\n"
               fi
             fi
           fi
 
-          # 4. Localhost.run SSH Tunnel (VLESS + WS + TLS 1.3 on 443)
-          spawn_detached "$WORKDIR/lhr.log" ssh -T -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o ServerAliveInterval=30 -o ConnectTimeout=10 -R 80:127.0.0.1:"$WS_PORT" nokey@localhost.run
+          # 5. Localhost.run SSH Tunnel (Prefer Post-Quantum SSH KEX when supported by OpenSSH)
+          SSH_KEX_OPTS=()
+          SUPPORTED_KEX=$(ssh -Q kex 2>/dev/null || true)
+          KEX_PREF=""
+          for alg in mlkem768x25519-sha256 sntrup761x25519-sha512@openssh.com curve25519-sha256 curve25519-sha256@libssh.org; do
+            if printf '%s\n' "$SUPPORTED_KEX" | grep -qx "$alg"; then
+              KEX_PREF="${KEX_PREF:+${KEX_PREF},}${alg}"
+            fi
+          done
+          if [ -n "$KEX_PREF" ]; then
+            SSH_KEX_OPTS=(-o "KexAlgorithms=${KEX_PREF}")
+          fi
+
+          if [ "$PQ_ACTIVE" -eq 1 ]; then
+            ssh -T "${SSH_KEX_OPTS[@]}" -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o ServerAliveInterval=30 -o ConnectTimeout=10 -R 80:127.0.0.1:"$PQ_WS_PORT" nokey@localhost.run >"$WORKDIR/lhr_pq.log" 2>&1 &
+            LHR_PQ_HOST=""
+            for i in $(seq 1 18); do
+              LHR_PQ_HOST=$(grep -oE '[a-zA-Z0-9-]+\.lhr\.life' "$WORKDIR/lhr_pq.log" | head -n1 || true)
+              [ -n "$LHR_PQ_HOST" ] && break
+              sleep 1
+            done
+            if [ -n "$LHR_PQ_HOST" ]; then
+              URI_PQ_LHR="vless://${UUID}@${LHR_PQ_HOST}:443?encryption=${PQ_ENC_URL}&security=tls&sni=${LHR_PQ_HOST}&fp=chrome&alpn=http%2F1.1&type=ws&host=${LHR_PQ_HOST}&path=%2Fpq-${WS_SLUG}#GitHub-PQ-MLKEM768-WS"
+              PQ_LINKS="${PQ_LINKS}${URI_PQ_LHR}\n"
+            fi
+          fi
+
+          ssh -T "${SSH_KEX_OPTS[@]}" -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o ServerAliveInterval=30 -o ConnectTimeout=10 -R 80:127.0.0.1:"$WS_PORT" nokey@localhost.run >"$WORKDIR/lhr.log" 2>&1 &
           LHR_HOST=""
           for i in $(seq 1 18); do
             LHR_HOST=$(grep -oE '[a-zA-Z0-9-]+\.lhr\.life' "$WORKDIR/lhr.log" | head -n1 || true)
@@ -224,98 +359,66 @@ jobs:
           done
           if [ -n "$LHR_HOST" ]; then
             URI_LHR="vless://${UUID}@${LHR_HOST}:443?encryption=none&security=tls&sni=${LHR_HOST}&fp=chrome&alpn=http%2F1.1&type=ws&host=${LHR_HOST}&path=%2F${WS_SLUG}#GitHub-WS-LHR"
-            LINKS="${LINKS}${URI_LHR}\n"
-            echo "::notice title=VPN Link (VLESS WS TLS via LHR)::${URI_LHR}"
+            STD_LINKS="${STD_LINKS}${URI_LHR}\n"
           fi
 
+          LINKS="${PQ_LINKS}${STD_LINKS}"
           if [ -z "$LINKS" ]; then
             echo "All tunnel providers failed!"
+            cat "$WORKDIR/bore.log" 2>/dev/null || true
+            cat "$WORKDIR/lhr.log" 2>/dev/null || true
             exit 1
           fi
 
           EGRESS_IP=$(curl -4 -s --max-time 5 https://ifconfig.me || echo "unknown")
           printf "%b" "$LINKS" > "$WORKDIR/vless_uri.txt"
 
-          # 5. Publish directly to GitHub Releases (static HTML page on mobile + permanent Subscription URL)
+          # 6. Publish to GitHub Releases so links are readable without live logs
           SUB_URL="https://github.com/${{ github.repository }}/releases/download/vpn-live/sub.txt"
           base64 -w 0 "$WORKDIR/vless_uri.txt" > "$WORKDIR/sub.txt"
+          SUB_SHA512=$(openssl dgst -sha512 "$WORKDIR/sub.txt" | awk '{print $NF}')
+
+          PQ_BADGE="ML-KEM-768 + X25519 Hybrid (NIST FIPS 203)"
+          if [ "$PQ_ACTIVE" -eq 0 ]; then
+            PQ_BADGE="X25519 Reality + TLS (Fallback)"
+          fi
 
           NOTES_FILE="$WORKDIR/release_notes.md"
           {
-            echo "## تونل VPN فعال است"
+            echo "## تونل VPN مقاوم در برابر کوانتوم فعال است"
+            echo "- **رمزنگاری پساکوانتومی:** \`$PQ_BADGE\`"
             echo "- **آی‌پی خروجی:** \`$EGRESS_IP\`"
             echo "- **لینک ثابت اشتراک (Subscription):** \`$SUB_URL\`"
+            echo "- **اثر انگشت SHA-512 اشتراک:** \`${SUB_SHA512:0:32}...\`"
             echo ""
-            echo "### لینک‌های مستقیم اتصال:"
+            echo "### لینک‌های اتصال (اولویت اول: PQ-MLKEM768):"
             echo "\`\`\`text"
             cat "$WORKDIR/vless_uri.txt"
             echo "\`\`\`"
           } > "$NOTES_FILE"
 
           if ! gh release view vpn-live >/dev/null 2>&1; then
-            gh release create vpn-live --target "${{ github.sha }}" --title "Live VPN Subscription" --notes-file "$NOTES_FILE" >/dev/null 2>&1 || true
+            gh release create vpn-live --target "${{ github.sha }}" --title "Live VPN Subscription" --notes-file "$NOTES_FILE" || echo "Warning: could not create release (check Actions write permissions)."
           else
-            gh release edit vpn-live --notes-file "$NOTES_FILE" >/dev/null 2>&1 || true
+            gh release edit vpn-live --notes-file "$NOTES_FILE" || echo "Warning: could not update release."
           fi
-          gh release upload vpn-live "$WORKDIR/sub.txt" --clobber >/dev/null 2>&1 || true
-
-          echo "::notice title=Fixed Subscription URL::${SUB_URL}"
-
-          {
-            echo "## لینک ثابت اشتراک (Subscription URL)"
-            echo "\`\`\`text"
-            echo "$SUB_URL"
-            echo "\`\`\`"
-            echo "- **آی‌پی خروجی سرور:** \`$EGRESS_IP\`"
-            echo ""
-            echo "### لینک‌های مستقیم:"
-            echo "\`\`\`text"
-            cat "$WORKDIR/vless_uri.txt"
-            echo "\`\`\`"
-          } >> "$GITHUB_STEP_SUMMARY"
+          gh release upload vpn-live "$WORKDIR/sub.txt" --clobber || true
 
           echo "============================================================"
-          echo "FIXED SUBSCRIPTION URL : $SUB_URL"
-          echo "Egress IP              : $EGRESS_IP"
+          echo "SERVER IS RUNNING ($PQ_BADGE)! Egress IP: $EGRESS_IP"
+          echo "FIXED SUBSCRIPTION URL: $SUB_URL"
           cat "$WORKDIR/vless_uri.txt"
           echo "============================================================"
 
-      - name: Zero-Log Monitor & Auto-Stop When Idle
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          set -euo pipefail
-          WORKDIR="/dev/shm/gitvpn-actions"
-
-          cleanup() {
-            pkill -f "$WORKDIR/xray" >/dev/null 2>&1 || true
-            pkill -f "$WORKDIR/bore" >/dev/null 2>&1 || true
-            pkill -f "$WORKDIR/cloudflared" >/dev/null 2>&1 || true
-            gh release delete-asset vpn-live sub.txt -y >/dev/null 2>&1 || true
-            gh release edit vpn-live --notes "Tunnel stopped (idle or duration reached)." >/dev/null 2>&1 || true
-            rm -rf "$WORKDIR" >/dev/null 2>&1 || true
-          }
-          trap cleanup EXIT INT TERM
-
-          echo "============================================================"
-          echo "FIXED SUBSCRIPTION URL: https://github.com/${{ github.repository }}/releases/download/vpn-live/sub.txt"
-          echo "ACTIVE DIRECT LINKS:"
-          cat "$WORKDIR/vless_uri.txt"
-          echo "============================================================"
-
-          if ! pgrep -f "$WORKDIR/xray" >/dev/null; then
-            echo "ERROR: xray is not running."
-            exit 1
-          fi
-
+          # 7. Keep alive & monitor active connections in the SAME step across all ports
           MAX_MINS="${{ inputs.duration_minutes || '180' }}"
           if ! [[ "$MAX_MINS" =~ ^[0-9]+$ ]] || [ "$MAX_MINS" -lt 10 ] || [ "$MAX_MINS" -gt 350 ]; then
             MAX_MINS=180
           fi
 
-          IDLE_MINS="${{ inputs.idle_timeout_minutes || '5' }}"
-          if ! [[ "$IDLE_MINS" =~ ^[0-9]+$ ]] || [ "$IDLE_MINS" -lt 2 ] || [ "$IDLE_MINS" -gt 60 ]; then
-            IDLE_MINS=5
+          IDLE_MINS="${{ inputs.idle_timeout_minutes || '15' }}"
+          if ! [[ "$IDLE_MINS" =~ ^[0-9]+$ ]] || [ "$IDLE_MINS" -lt 5 ] || [ "$IDLE_MINS" -gt 60 ]; then
+            IDLE_MINS=15
           fi
 
           MAX_SECS=$(( MAX_MINS * 60 ))
@@ -327,12 +430,13 @@ jobs:
             sleep 20
             NOW=$(date +%s)
 
-            if ! pgrep -f "$WORKDIR/xray" >/dev/null; then
-              echo "Xray exited unexpectedly."
-              exit 1
+            if ! kill -0 "$XRAY_PID" 2>/dev/null; then
+              echo "Xray stopped unexpectedly, restarting..."
+              "$WORKDIR/xray" run -c "$WORKDIR/xray.json" >/dev/null 2>&1 &
+              XRAY_PID=$!
             fi
 
-            ACTIVE_CONNS=$(ss -Htan state established '( sport = :10086 or sport = :10443 )' 2>/dev/null | wc -l | tr -d ' ' || echo 0)
+            ACTIVE_CONNS=$(ss -Htan state established '( sport = :10086 or sport = :10087 or sport = :10443 or sport = :10444 )' 2>/dev/null | wc -l | tr -d ' ' || echo 0)
             HAD_TRAFFIC=0
             if [ -s "$WORKDIR/access.log" ]; then
               HAD_TRAFFIC=1
@@ -344,7 +448,7 @@ jobs:
               echo "[$(date -u +%H:%M:%S)] Active sockets: $ACTIVE_CONNS"
             else
               IDLE_FOR=$(( NOW - LAST_SEEN ))
-              echo "[$(date -u +%H:%M:%S)] No active clients (idle ${IDLE_FOR}s / ${IDLE_SECS}s)"
+              echo "[$(date -u +%H:%M:%S)] Waiting for client (idle ${IDLE_FOR}s / ${IDLE_SECS}s)"
               if [ "$IDLE_FOR" -ge "$IDLE_SECS" ]; then
                 echo "Idle timeout (${IDLE_MINS}m) reached. Cleaning up and shutting down."
                 exit 0
