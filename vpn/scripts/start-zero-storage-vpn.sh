@@ -141,14 +141,14 @@ fi
 
 VLESS_URIS=""
 
-# Pinggy Raw TCP (VLESS + Reality)
-nohup ssh -p 443 -N -T "${SSH_KEX_OPTS[@]}" -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o ExitOnForwardFailure=yes -o ServerAliveInterval=30 -R "0:127.0.0.1:${REALITY_PORT}" tcp@free.pinggy.io >"$RUNTIME_DIR/pinggy.log" 2>&1 </dev/null &
+# Pinggy Raw TCP (VLESS + Reality) with persistent pipe stdin
+(while sleep 3600; do :; done) | nohup ssh -p 443 -T "${SSH_KEX_OPTS[@]}" -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o ExitOnForwardFailure=yes -o ServerAliveInterval=30 -R "0:127.0.0.1:${REALITY_PORT}" tcp@free.pinggy.io >"$RUNTIME_DIR/pinggy.log" 2>&1 &
 for i in $(seq 1 15); do
   PINGGY_ADDR=$(grep -oE 'tcp://[a-zA-Z0-9.-]+:[0-9]+' "$RUNTIME_DIR/pinggy.log" | head -n1 | sed 's|tcp://||' || true)
   if [ -n "$PINGGY_ADDR" ]; then
     PINGGY_HOST="${PINGGY_ADDR%%:*}"
     PINGGY_PORT="${PINGGY_ADDR##*:}"
-    if timeout 4 bash -c "exec 3<>/dev/tcp/${PINGGY_HOST}/${PINGGY_PORT}" >/dev/null 2>&1; then
+    if timeout 4 bash -c "exec 9<>/dev/tcp/${PINGGY_HOST}/${PINGGY_PORT}" >/dev/null 2>&1; then
       VLESS_URIS="${VLESS_URIS}vless://${UUID}@${PINGGY_HOST}:${PINGGY_PORT}?encryption=none&flow=xtls-rprx-vision&security=reality&sni=www.microsoft.com&fp=chrome&pbk=${PUB_KEY}&sid=${SHORT_ID}&type=tcp#GitHub-Codespace-Pinggy\n"
       break
     fi
@@ -156,11 +156,11 @@ for i in $(seq 1 15); do
   sleep 1
 done
 
-# Bore TCP fallback
+# Bore TCP via tag redirect (avoids GitHub API rate limits)
 if [ ! -x "$RUNTIME_DIR/bore" ]; then
-  BORE_URL=$(curl -fsSL --max-time 15 https://api.github.com/repos/ekzhang/bore/releases/latest \
-    | grep -oE 'https://[^"]+x86_64-unknown-linux-musl\.tar\.gz' | head -n1 || true)
-  if [ -n "$BORE_URL" ]; then
+  BORE_TAG=$(curl -fsSLI --max-time 15 -o /dev/null -w '%{url_effective}' https://github.com/ekzhang/bore/releases/latest 2>/dev/null | sed 's|.*/||' || true)
+  if [ -n "$BORE_TAG" ] && [[ "$BORE_TAG" == v* ]]; then
+    BORE_URL="https://github.com/ekzhang/bore/releases/download/${BORE_TAG}/bore-${BORE_TAG}-x86_64-unknown-linux-musl.tar.gz"
     curl -fsSL --max-time 25 -o "$RUNTIME_DIR/bore.tar.gz" "$BORE_URL" || true
     tar -xzf "$RUNTIME_DIR/bore.tar.gz" -C "$RUNTIME_DIR/" bore 2>/dev/null || true
     rm -f "$RUNTIME_DIR/bore.tar.gz"
@@ -172,7 +172,7 @@ if [ -x "$RUNTIME_DIR/bore" ]; then
   nohup "$RUNTIME_DIR/bore" local "$REALITY_PORT" --to bore.pub >"$RUNTIME_DIR/bore.log" 2>&1 </dev/null &
   for i in $(seq 1 15); do
     BORE_PORT=$(grep -oE 'bore\.pub:[0-9]+' "$RUNTIME_DIR/bore.log" | head -n1 | cut -d: -f2 || true)
-    if [ -n "$BORE_PORT" ] && timeout 4 bash -c "exec 3<>/dev/tcp/bore.pub/${BORE_PORT}" >/dev/null 2>&1; then
+    if [ -n "$BORE_PORT" ] && timeout 4 bash -c "exec 9<>/dev/tcp/bore.pub/${BORE_PORT}" >/dev/null 2>&1; then
       VLESS_URIS="${VLESS_URIS}vless://${UUID}@bore.pub:${BORE_PORT}?encryption=none&flow=xtls-rprx-vision&security=reality&sni=www.microsoft.com&fp=chrome&pbk=${PUB_KEY}&sid=${SHORT_ID}&type=tcp#GitHub-Codespace-Reality\n"
       break
     fi

@@ -42,12 +42,19 @@ jobs:
           chmod 700 "$WORKDIR"
           touch "$WORKDIR/access.log"
 
+          # Dedicated silent stdin FIFOs so ssh -T allocates tunnels and never sees EOF
+          mkfifo "$WORKDIR/fifo_pinggy_ws" "$WORKDIR/fifo_pinggy_tcp" "$WORKDIR/fifo_serveo" "$WORKDIR/fifo_lhr"
+          exec 5<>"$WORKDIR/fifo_pinggy_ws"
+          exec 6<>"$WORKDIR/fifo_pinggy_tcp"
+          exec 7<>"$WORKDIR/fifo_serveo"
+          exec 8<>"$WORKDIR/fifo_lhr"
+
           cleanup() {
+            exec 5>&- 6>&- 7>&- 8>&- 2>/dev/null || true
             pkill -f "$WORKDIR/xray" >/dev/null 2>&1 || true
             pkill -f "$WORKDIR/bore" >/dev/null 2>&1 || true
             pkill -f "$WORKDIR/cloudflared" >/dev/null 2>&1 || true
             pkill -f "free\.pinggy\.io" >/dev/null 2>&1 || true
-            pkill -f "a\.pinggy\.io" >/dev/null 2>&1 || true
             pkill -f "serveo\.net" >/dev/null 2>&1 || true
             pkill -f "nokey@localhost\.run" >/dev/null 2>&1 || true
             gh release delete-asset vpn-live sub.txt -y >/dev/null 2>&1 || true
@@ -177,7 +184,6 @@ jobs:
           EOF
           chmod 600 "$WORKDIR/xray.json"
 
-          # Start Xray in the same step
           "$WORKDIR/xray" run -c "$WORKDIR/xray.json" >/dev/null 2>&1 &
           XRAY_PID=$!
           sleep 1
@@ -201,16 +207,23 @@ jobs:
 
           probe_tcp() {
             local host="$1" port="$2"
-            timeout 4 bash -c "exec 3<>/dev/tcp/${host}/${port}" >/dev/null 2>&1
+            timeout 4 bash -c "exec 9<>/dev/tcp/${host}/${port}" >/dev/null 2>&1
           }
 
           probe_ws_https() {
             local host="$1" path="$2"
-            local code
-            code=$(curl -sk -o /dev/null -w "%{http_code}" --max-time 5 \
-              "https://${host}${path}" || echo "000")
-            # Xray WS inbound returns 400 Bad Request on non-Upgrade GET, proving end-to-end reachability
-            [ "$code" = "400" ] || [ "$code" = "426" ]
+            rm -f "$WORKDIR/hdr.txt"
+            curl -sk -o /dev/null -D "$WORKDIR/hdr.txt" --max-time 4 \
+              -H "Connection: Upgrade" \
+              -H "Upgrade: websocket" \
+              -H "Sec-WebSocket-Version: 13" \
+              -H "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==" \
+              -H "X-Pinggy-No-Screen: true" \
+              "https://${host}${path}" >/dev/null 2>&1 || true
+            if [ -s "$WORKDIR/hdr.txt" ] && grep -qiE '^HTTP/[0-9.]+ (101|400|426)' "$WORKDIR/hdr.txt"; then
+              return 0
+            fi
+            return 1
           }
 
           LINKS=""
@@ -226,15 +239,16 @@ jobs:
               if kill -0 "$CF_PID" 2>/dev/null; then
                 URI_STATIC="vless://${UUID}@${CF_DOMAIN}:443?encryption=none&security=tls&sni=${CF_DOMAIN}&fp=chrome&alpn=http%2F1.1&type=ws&host=${CF_DOMAIN}&path=%2F${WS_SLUG}#GitHub-Static-CF"
                 LINKS="${LINKS}${URI_STATIC}\n"
+                echo "[OK] Cloudflare Static Tunnel active: ${CF_DOMAIN}"
               fi
             else
-              for attempt in 1 2 3; do
+              for attempt in 1 2; do
                 pkill -f "$WORKDIR/cloudflared" >/dev/null 2>&1 || true
                 : > "$WORKDIR/cf.log"
                 "$WORKDIR/cloudflared" tunnel --no-autoupdate --protocol http2 --url "http://127.0.0.1:${WS_PORT}" >"$WORKDIR/cf.log" 2>&1 </dev/null &
                 CF_PID=$!
                 CF_HOST=""
-                for i in $(seq 1 14); do
+                for i in $(seq 1 12); do
                   CF_HOST=$(grep -oE 'https://[a-zA-Z0-9-]+\.trycloudflare\.com' "$WORKDIR/cf.log" | head -n1 | sed 's|https://||' || true)
                   [ -n "$CF_HOST" ] && break
                   if grep -qiE '429|Tunnelstore request failed' "$WORKDIR/cf.log"; then
@@ -247,57 +261,69 @@ jobs:
                   if probe_ws_https "$CF_HOST" "$WS_PATH"; then
                     URI_CF="vless://${UUID}@${CF_HOST}:443?encryption=none&security=tls&sni=${CF_HOST}&fp=chrome&alpn=http%2F1.1&type=ws&host=${CF_HOST}&path=%2F${WS_SLUG}#GitHub-CF-PQ-TLS"
                     LINKS="${LINKS}${URI_CF}\n"
+                    echo "[OK] Cloudflare Quick Tunnel active: ${CF_HOST}"
                     break
                   fi
                 fi
-                sleep $(( attempt * 6 ))
+                echo "[INFO] Cloudflare Quick Tunnel attempt ${attempt} unavailable."
+                sleep 4
               done
             fi
           fi
 
-          # 4. Pinggy Raw TCP Tunnel (VLESS + Reality + XTLS-Vision, short URI, port 443 SSH egress)
-          ssh -p 443 -N -T "${SSH_KEX_OPTS[@]}" -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o ExitOnForwardFailure=yes -o ServerAliveInterval=30 -o ConnectTimeout=10 -R "0:127.0.0.1:${REALITY_PORT}" tcp@free.pinggy.io >"$WORKDIR/pinggy.log" 2>&1 </dev/null &
-          PINGGY_PID=$!
-          PINGGY_ADDR=""
+          # 4. Pinggy HTTPS WebSocket Tunnel (Port 443 TLS + WS; -T without -N + FIFO stdin)
+          ssh -p 443 -T "${SSH_KEX_OPTS[@]}" -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o ExitOnForwardFailure=yes -o ServerAliveInterval=30 -o ConnectTimeout=10 -R "0:127.0.0.1:${WS_PORT}" free.pinggy.io <&5 >"$WORKDIR/pinggy_ws.log" 2>&1 &
+          PINGGY_WS_PID=$!
+          PINGGY_WS_HOST=""
           for i in $(seq 1 15); do
-            PINGGY_ADDR=$(grep -oE 'tcp://[a-zA-Z0-9.-]+:[0-9]+' "$WORKDIR/pinggy.log" | head -n1 | sed 's|tcp://||' || true)
-            [ -n "$PINGGY_ADDR" ] && break
-            kill -0 "$PINGGY_PID" 2>/dev/null || break
+            PINGGY_WS_HOST=$(grep -oE 'https://[a-zA-Z0-9.-]+\.(a\.free\.)?pinggy\.link' "$WORKDIR/pinggy_ws.log" | head -n1 | sed 's|https://||' || true)
+            [ -n "$PINGGY_WS_HOST" ] && break
+            kill -0 "$PINGGY_WS_PID" 2>/dev/null || break
             sleep 1
           done
-          if [ -n "$PINGGY_ADDR" ] && kill -0 "$PINGGY_PID" 2>/dev/null; then
+          if [ -n "$PINGGY_WS_HOST" ] && kill -0 "$PINGGY_WS_PID" 2>/dev/null; then
+            sleep 2
+            if probe_ws_https "$PINGGY_WS_HOST" "$WS_PATH"; then
+              URI_PINGGY_WS="vless://${UUID}@${PINGGY_WS_HOST}:443?encryption=none&security=tls&sni=${PINGGY_WS_HOST}&fp=chrome&alpn=http%2F1.1&type=ws&host=${PINGGY_WS_HOST}&path=%2F${WS_SLUG}#GitHub-WS-Pinggy"
+              LINKS="${LINKS}${URI_PINGGY_WS}\n"
+              echo "[OK] Pinggy HTTPS/WS active: ${PINGGY_WS_HOST}"
+            else
+              echo "[WARN] Pinggy HTTPS WS probe failed (${PINGGY_WS_HOST}): $(head -n1 "$WORKDIR/hdr.txt" 2>/dev/null || true)"
+            fi
+          else
+            echo "[INFO] Pinggy HTTPS did not allocate host."
+          fi
+
+          # 5. Pinggy Raw TCP Tunnel (VLESS + Reality + XTLS-Vision)
+          ssh -p 443 -T "${SSH_KEX_OPTS[@]}" -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o ExitOnForwardFailure=yes -o ServerAliveInterval=30 -o ConnectTimeout=10 -R "0:127.0.0.1:${REALITY_PORT}" tcp@free.pinggy.io <&6 >"$WORKDIR/pinggy_tcp.log" 2>&1 &
+          PINGGY_TCP_PID=$!
+          PINGGY_ADDR=""
+          for i in $(seq 1 15); do
+            PINGGY_ADDR=$(grep -oE 'tcp://[a-zA-Z0-9.-]+:[0-9]+' "$WORKDIR/pinggy_tcp.log" | head -n1 | sed 's|tcp://||' || true)
+            [ -n "$PINGGY_ADDR" ] && break
+            kill -0 "$PINGGY_TCP_PID" 2>/dev/null || break
+            sleep 1
+          done
+          if [ -n "$PINGGY_ADDR" ] && kill -0 "$PINGGY_TCP_PID" 2>/dev/null; then
             PINGGY_HOST="${PINGGY_ADDR%%:*}"
             PINGGY_PORT="${PINGGY_ADDR##*:}"
             if probe_tcp "$PINGGY_HOST" "$PINGGY_PORT"; then
-              URI_PINGGY="vless://${UUID}@${PINGGY_HOST}:${PINGGY_PORT}?encryption=none&flow=xtls-rprx-vision&security=reality&sni=www.microsoft.com&fp=chrome&pbk=${PUB_KEY}&sid=${SHORT_ID}&type=tcp#GitHub-Reality-Pinggy"
-              LINKS="${LINKS}${URI_PINGGY}\n"
+              URI_PINGGY_TCP="vless://${UUID}@${PINGGY_HOST}:${PINGGY_PORT}?encryption=none&flow=xtls-rprx-vision&security=reality&sni=www.microsoft.com&fp=chrome&pbk=${PUB_KEY}&sid=${SHORT_ID}&type=tcp#GitHub-Reality-Pinggy"
+              LINKS="${LINKS}${URI_PINGGY_TCP}\n"
+              echo "[OK] Pinggy TCP Reality active: ${PINGGY_HOST}:${PINGGY_PORT}"
+            else
+              echo "[WARN] Pinggy TCP probe failed (${PINGGY_HOST}:${PINGGY_PORT})"
             fi
+          else
+            echo "[INFO] Pinggy TCP did not allocate address."
           fi
 
-          # 5. Serveo HTTP/TLS WebSocket Tunnel (Port 443 WS + TLS)
-          ssh -N -T "${SSH_KEX_OPTS[@]}" -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o ExitOnForwardFailure=yes -o ServerAliveInterval=30 -o ConnectTimeout=10 -R "80:127.0.0.1:${WS_PORT}" serveo.net >"$WORKDIR/serveo.log" 2>&1 </dev/null &
-          SERVEO_PID=$!
-          SERVEO_HOST=""
-          for i in $(seq 1 15); do
-            SERVEO_HOST=$(grep -oE 'https://[a-zA-Z0-9.-]+\.(serveo\.net|serveousercontent\.com)' "$WORKDIR/serveo.log" | head -n1 | sed 's|https://||' || true)
-            [ -n "$SERVEO_HOST" ] && break
-            kill -0 "$SERVEO_PID" 2>/dev/null || break
-            sleep 1
-          done
-          if [ -n "$SERVEO_HOST" ] && kill -0 "$SERVEO_PID" 2>/dev/null; then
-            sleep 2
-            if probe_ws_https "$SERVEO_HOST" "$WS_PATH"; then
-              URI_SERVEO="vless://${UUID}@${SERVEO_HOST}:443?encryption=none&security=tls&sni=${SERVEO_HOST}&fp=chrome&alpn=http%2F1.1&type=ws&host=${SERVEO_HOST}&path=%2F${WS_SLUG}#GitHub-WS-Serveo"
-              LINKS="${LINKS}${URI_SERVEO}\n"
-            fi
-          fi
-
-          # 6. Bore TCP Tunnel (Single clean VLESS + Reality + Vision tunnel)
-          BORE_URL=$(curl -fsSL --max-time 15 https://api.github.com/repos/ekzhang/bore/releases/latest \
-            | grep -oE 'https://[^"]+x86_64-unknown-linux-musl\.tar\.gz' | head -n1 || true)
-          if [ -n "$BORE_URL" ]; then
+          # 6. Bore TCP Tunnel (Using GitHub tag redirect to avoid API 403 rate limits)
+          BORE_TAG=$(curl -fsSLI --max-time 15 -o /dev/null -w '%{url_effective}' https://github.com/ekzhang/bore/releases/latest 2>/dev/null | sed 's|.*/||' || true)
+          if [ -n "$BORE_TAG" ] && [[ "$BORE_TAG" == v* ]]; then
+            BORE_URL="https://github.com/ekzhang/bore/releases/download/${BORE_TAG}/bore-${BORE_TAG}-x86_64-unknown-linux-musl.tar.gz"
             curl -fsSL --max-time 25 -o "$WORKDIR/bore.tar.gz" "$BORE_URL" || true
-            if [ -f "$WORKDIR/bore.tar.gz" ]; then
+            if [ -s "$WORKDIR/bore.tar.gz" ]; then
               tar -xzf "$WORKDIR/bore.tar.gz" -C "$WORKDIR/" bore || true
               rm -f "$WORKDIR/bore.tar.gz"
               chmod 700 "$WORKDIR/bore" || true
@@ -313,12 +339,38 @@ jobs:
               if [ -n "$BORE_PORT" ] && kill -0 "$BORE_PID" 2>/dev/null && probe_tcp "bore.pub" "$BORE_PORT"; then
                 URI_BORE="vless://${UUID}@bore.pub:${BORE_PORT}?encryption=none&flow=xtls-rprx-vision&security=reality&sni=www.microsoft.com&fp=chrome&pbk=${PUB_KEY}&sid=${SHORT_ID}&type=tcp#GitHub-Reality-Bore"
                 LINKS="${LINKS}${URI_BORE}\n"
+                echo "[OK] Bore Reality active: bore.pub:${BORE_PORT}"
+              else
+                echo "[WARN] Bore tunnel failed or unreachable."
               fi
             fi
           fi
 
-          # 7. Localhost.run SSH Tunnel (Only published if persistent & end-to-end verified)
-          ssh -N -T "${SSH_KEX_OPTS[@]}" -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o ExitOnForwardFailure=yes -o ServerAliveInterval=30 -o ConnectTimeout=10 -R "80:127.0.0.1:${WS_PORT}" nokey@localhost.run >"$WORKDIR/lhr.log" 2>&1 </dev/null &
+          # 7. Serveo HTTPS/WS Tunnel (-T without -N + FIFO stdin)
+          ssh -T "${SSH_KEX_OPTS[@]}" -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o ExitOnForwardFailure=yes -o ServerAliveInterval=30 -o ConnectTimeout=10 -R "80:127.0.0.1:${WS_PORT}" serveo.net <&7 >"$WORKDIR/serveo.log" 2>&1 &
+          SERVEO_PID=$!
+          SERVEO_HOST=""
+          for i in $(seq 1 15); do
+            SERVEO_HOST=$(grep -oE 'https://[a-zA-Z0-9.-]+\.(serveo\.net|serveousercontent\.com)' "$WORKDIR/serveo.log" | head -n1 | sed 's|https://||' || true)
+            [ -n "$SERVEO_HOST" ] && break
+            kill -0 "$SERVEO_PID" 2>/dev/null || break
+            sleep 1
+          done
+          if [ -n "$SERVEO_HOST" ] && kill -0 "$SERVEO_PID" 2>/dev/null; then
+            sleep 2
+            if probe_ws_https "$SERVEO_HOST" "$WS_PATH"; then
+              URI_SERVEO="vless://${UUID}@${SERVEO_HOST}:443?encryption=none&security=tls&sni=${SERVEO_HOST}&fp=chrome&alpn=http%2F1.1&type=ws&host=${SERVEO_HOST}&path=%2F${WS_SLUG}#GitHub-WS-Serveo"
+              LINKS="${LINKS}${URI_SERVEO}\n"
+              echo "[OK] Serveo WS active: ${SERVEO_HOST}"
+            else
+              echo "[WARN] Serveo WS probe failed (${SERVEO_HOST}): $(head -n1 "$WORKDIR/hdr.txt" 2>/dev/null || true)"
+            fi
+          else
+            echo "[INFO] Serveo did not allocate host."
+          fi
+
+          # 8. Localhost.run SSH Tunnel (-T without -N + FIFO stdin so tunnel prints lhr.life and persists)
+          ssh -T "${SSH_KEX_OPTS[@]}" -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o ExitOnForwardFailure=yes -o ServerAliveInterval=30 -o ConnectTimeout=10 -R "80:127.0.0.1:${WS_PORT}" nokey@localhost.run <&8 >"$WORKDIR/lhr.log" 2>&1 &
           LHR_PID=$!
           LHR_HOST=""
           for i in $(seq 1 15); do
@@ -332,23 +384,27 @@ jobs:
             if probe_ws_https "$LHR_HOST" "$WS_PATH"; then
               URI_LHR="vless://${UUID}@${LHR_HOST}:443?encryption=none&security=tls&sni=${LHR_HOST}&fp=chrome&alpn=http%2F1.1&type=ws&host=${LHR_HOST}&path=%2F${WS_SLUG}#GitHub-WS-LHR"
               LINKS="${LINKS}${URI_LHR}\n"
+              echo "[OK] Localhost.run WS active: ${LHR_HOST}"
+            else
+              echo "[WARN] Localhost.run WS probe failed (${LHR_HOST}): $(head -n1 "$WORKDIR/hdr.txt" 2>/dev/null || true)"
             fi
+          else
+            echo "[INFO] Localhost.run did not allocate host."
           fi
 
           if [ -z "$LINKS" ]; then
-            echo "All verified tunnel providers failed!"
-            cat "$WORKDIR/cf.log" 2>/dev/null || true
-            cat "$WORKDIR/pinggy.log" 2>/dev/null || true
-            cat "$WORKDIR/serveo.log" 2>/dev/null || true
-            cat "$WORKDIR/bore.log" 2>/dev/null || true
-            cat "$WORKDIR/lhr.log" 2>/dev/null || true
+            echo "All verified tunnel providers failed! Diagnostics:"
+            for log in cf.log pinggy_ws.log pinggy_tcp.log bore.log serveo.log lhr.log; do
+              echo "--- $log ---"
+              cat "$WORKDIR/$log" 2>/dev/null || true
+            done
             exit 1
           fi
 
           EGRESS_IP=$(curl -4 -s --max-time 5 https://ifconfig.me || echo "unknown")
           printf "%b" "$LINKS" > "$WORKDIR/vless_uri.txt"
 
-          # 8. Publish verified short links to GitHub Releases
+          # 9. Publish verified short links to GitHub Releases
           SUB_URL="https://github.com/${{ github.repository }}/releases/download/vpn-live/sub.txt"
           base64 -w 0 "$WORKDIR/vless_uri.txt" > "$WORKDIR/sub.txt"
           SUB_SHA512=$(openssl dgst -sha512 "$WORKDIR/sub.txt" | awk '{print $NF}')
@@ -361,7 +417,7 @@ jobs:
             echo "- **امنیت پساکوانتومی:** TLS 1.3 (X25519MLKEM768) / OpenSSH PQC + Xray Reality"
             echo "- **اثر انگشت SHA-512:** \`${SUB_SHA512:0:24}...\`"
             echo ""
-            echo "### لینک‌های تست‌شده (کوتاه و سازگار با همه کلاینت‌ها):"
+            echo "### لینک‌های تست‌شده و آماده اتصال:"
             echo "\`\`\`text"
             cat "$WORKDIR/vless_uri.txt"
             echo "\`\`\`"
@@ -380,7 +436,7 @@ jobs:
           cat "$WORKDIR/vless_uri.txt"
           echo "============================================================"
 
-          # 9. Keep alive & monitor active connections in the SAME step
+          # 10. Keep alive & monitor active connections in the SAME step
           MAX_MINS="${{ inputs.duration_minutes || '180' }}"
           if ! [[ "$MAX_MINS" =~ ^[0-9]+$ ]] || [ "$MAX_MINS" -lt 10 ] || [ "$MAX_MINS" -gt 350 ]; then
             MAX_MINS=180
