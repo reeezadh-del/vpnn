@@ -1,0 +1,6 @@
+{
+  "name": "گیت‌وی‌پی‌ان استودیو | سازنده سرور VPN آی‌پی ثابت روی گیت‌هاب",
+  "description": "ابزار مهندسی ساخت، پیکربندی و استقرار خودکار سرور VPN با آی‌پی ثابت از طریق GitHub Actions، Tailscale و Codespaces با تولید کلید واقعی WireGuard و VLESS Reality",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

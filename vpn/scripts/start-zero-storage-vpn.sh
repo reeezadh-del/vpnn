@@ -1,0 +1,89 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+RUNTIME_DIR="/tmp/gitvpn-runtime"
+LOCAL_PORT="${LOCAL_PORT:-10086}"
+mkdir -p "$RUNTIME_DIR"
+
+# Generate fresh ephemeral credentials in /tmp (never stored in Git)
+UUID=$(cat /proc/sys/kernel/random/uuid)
+WS_PATH="/ws-$(head -c 6 /dev/urandom | od -An -tx1 | tr -d ' \n')"
+
+if [ ! -x "$RUNTIME_DIR/xray" ]; then
+  echo "[gitvpn] Downloading Xray-core into /tmp..."
+  curl -fsSL -o "$RUNTIME_DIR/xray.zip" https://github.com/XTLS/Xray-core/releases/latest/download/Xray-linux-64.zip
+  unzip -qo "$RUNTIME_DIR/xray.zip" xray -d "$RUNTIME_DIR/"
+  chmod +x "$RUNTIME_DIR/xray"
+  rm -f "$RUNTIME_DIR/xray.zip"
+fi
+
+if [ ! -x "$RUNTIME_DIR/cloudflared" ]; then
+  echo "[gitvpn] Downloading cloudflared into /tmp..."
+  curl -fsSL -o "$RUNTIME_DIR/cloudflared" https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64
+  chmod +x "$RUNTIME_DIR/cloudflared"
+fi
+
+cat <<EOF >"$RUNTIME_DIR/xray.json"
+{
+  "log": { "loglevel": "warning" },
+  "inbounds": [
+    {
+      "listen": "127.0.0.1",
+      "port": $LOCAL_PORT,
+      "protocol": "vless",
+      "settings": {
+        "clients": [{ "id": "$UUID", "email": "ephemeral-codespace" }],
+        "decryption": "none"
+      },
+      "streamSettings": {
+        "network": "ws",
+        "security": "none",
+        "wsSettings": { "path": "$WS_PATH" }
+      }
+    }
+  ],
+  "outbounds": [{ "protocol": "freedom", "tag": "direct" }]
+}
+EOF
+
+pkill -f "$RUNTIME_DIR/xray" >/dev/null 2>&1 || true
+pkill -f "$RUNTIME_DIR/cloudflared" >/dev/null 2>&1 || true
+
+nohup "$RUNTIME_DIR/xray" run -c "$RUNTIME_DIR/xray.json" >"$RUNTIME_DIR/xray.log" 2>&1 &
+nohup "$RUNTIME_DIR/cloudflared" tunnel --no-autoupdate --url "http://127.0.0.1:$LOCAL_PORT" >"$RUNTIME_DIR/cf.log" 2>&1 &
+
+HOST=""
+for i in $(seq 1 30); do
+  HOST=$(grep -oE 'https://[a-zA-Z0-9-]+\.trycloudflare\.com' "$RUNTIME_DIR/cf.log" | head -n1 | sed 's|https://||' || true)
+  [ -n "$HOST" ] && break
+  sleep 1
+done
+
+EGRESS_IP=$(curl -4 -s --max-time 5 https://ifconfig.me || echo "unknown")
+
+if [ -n "$HOST" ]; then
+  ENC_PATH=$(python3 -c "import urllib.parse, sys; print(urllib.parse.quote(sys.argv[1], safe=''))" "$WS_PATH" 2>/dev/null || echo "$WS_PATH")
+  VLESS_URI="vless://${UUID}@${HOST}:443?encryption=none&security=tls&sni=${HOST}&fp=chrome&type=ws&host=${HOST}&path=${ENC_PATH}#GitHub-Codespace"
+
+  mkdir -p public
+  cat <<JSON > public/runtime-tunnel.json
+{
+  "active": true,
+  "host": "$HOST",
+  "uuid": "$UUID",
+  "wsPath": "$WS_PATH",
+  "egressIp": "$EGRESS_IP",
+  "vlessUri": "$VLESS_URI",
+  "startedAt": "$(date -u +"%Y-%m-%dT%H:%M:%SZ")"
+}
+JSON
+
+  echo ""
+  echo "============================================================"
+  echo "GitHub Zero-Storage VPN Active (Nothing saved to GitHub)"
+  echo "Egress IPv4 : $EGRESS_IP"
+  echo "VLESS URI   : $VLESS_URI"
+  echo "============================================================"
+else
+  echo "[gitvpn] Could not obtain trycloudflare URL. Check $RUNTIME_DIR/cf.log"
+fi

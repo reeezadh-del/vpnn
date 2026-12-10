@@ -1,11 +1,23 @@
-<div align="center">
+# گیت‌وی‌پی‌ان استودیو (پروژه آماده آپلود مستقیم روی گیت‌هاب)
 
-<img width="1200" height="475" alt="GHBanner" src="https://github.com/user-attachments/assets/0aa67016-6eaf-458a-adb2-6e31a0763ed6" />
+این مخزن به‌گونه‌ای آماده شده که **بلافاصله پس از آپلود روی GitHub**، بدون نیاز به خرید سرور خارجی و **بدون ذخیره هیچ Secret یا اطلاعات کاربری روی گیت‌هاب** قابل اجراست.
 
-  <h1>Built with AI Studio</h2>
+## ویژگی کلیدی: بدون ذخیره داده روی گیت‌هاب (Zero-Storage)
+- هیچ کلید خصوصی، توکن یا Secretی در مخزن گیت‌هاب ذخیره نمی‌شود.
+- هنگام اجرا (در **GitHub Codespaces** یا **GitHub Actions**)، یک UUID و مسیر WebSocket موقت در حافظه موقت (`/tmp`) ساخته می‌شود و تانل رایگان روی پورت `443` بالا می‌آید.
 
-  <p>The fastest path from prompt to production with Gemini.</p>
+## روش ۱: اجرا با یک کلیک در GitHub Codespaces
+1. همین پروژه را روی مخزن GitHub خود Push کنید.
+2. از تب **Code > Codespaces** گزینه **Create codespace on main** را بزنید.
+3. اسکریپت `vpn/scripts/start-zero-storage-vpn.sh` به‌صورت خودکار Xray و `cloudflared` را اجرا کرده و پنل وب را روی پورت `3000` باز می‌کند تا لینک `vless://` و کد QR زنده را مستقیماً ببینید.
 
-  <a href="https://aistudio.google.com/apps">Start building</a>
+## روش ۲: اجرا از تب GitHub Actions (بدون نیاز به Codespaces)
+1. به تب **Actions** در مخزن بروید.
+2. ورک‌فلو **Run Zero-Storage VPN Node** را انتخاب و **Run workflow** را بزنید.
+3. پس از چند ثانیه وارد اجرای فعال شوید تا لینک `vless://` و IP خروجی در بخش **Summary** نمایش داده شود.
 
-</div>
+## اجرای پنل وب به‌صورت محلی
+\`\`\`bash
+npm install
+npm run dev
+\`\`\`

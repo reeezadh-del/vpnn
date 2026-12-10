@@ -1,0 +1,90 @@
+name: Run Zero-Storage VPN Node
+
+on:
+  workflow_dispatch:
+    inputs:
+      duration_minutes:
+        description: 'مدت زمان فعال ماندن تونل (دقیقه، حداکثر 350)'
+        required: true
+        default: '180'
+
+jobs:
+  ephemeral-vpn:
+    name: Ephemeral Xray + Cloudflare Tunnel
+    runs-on: ubuntu-latest
+    timeout-minutes: 355
+    steps:
+      - name: Generate Ephemeral Keys & Launch Tunnel (Zero Secrets)
+        run: |
+          set -euo pipefail
+          WORKDIR="/tmp/gitvpn-actions"
+          mkdir -p "$WORKDIR"
+
+          UUID=$(cat /proc/sys/kernel/random/uuid)
+          WS_PATH="/ws-$(head -c 6 /dev/urandom | od -An -tx1 | tr -d ' \n')"
+          LOCAL_PORT=10086
+
+          curl -fsSL -o "$WORKDIR/xray.zip" https://github.com/XTLS/Xray-core/releases/latest/download/Xray-linux-64.zip
+          unzip -qo "$WORKDIR/xray.zip" xray -d "$WORKDIR/"
+          chmod +x "$WORKDIR/xray"
+
+          curl -fsSL -o "$WORKDIR/cloudflared" https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64
+          chmod +x "$WORKDIR/cloudflared"
+
+          cat <<EOF >"$WORKDIR/xray.json"
+          {
+            "log": { "loglevel": "warning" },
+            "inbounds": [
+              {
+                "listen": "127.0.0.1",
+                "port": $LOCAL_PORT,
+                "protocol": "vless",
+                "settings": {
+                  "clients": [{ "id": "$UUID", "email": "ephemeral-user" }],
+                  "decryption": "none"
+                },
+                "streamSettings": {
+                  "network": "ws",
+                  "security": "none",
+                  "wsSettings": { "path": "$WS_PATH" }
+                }
+              }
+            ],
+            "outbounds": [{ "protocol": "freedom", "tag": "direct" }]
+          }
+          EOF
+
+          nohup "$WORKDIR/xray" run -c "$WORKDIR/xray.json" >"$WORKDIR/xray.log" 2>&1 &
+          nohup "$WORKDIR/cloudflared" tunnel --no-autoupdate --url "http://127.0.0.1:$LOCAL_PORT" >"$WORKDIR/cf.log" 2>&1 &
+
+          HOST=""
+          for i in $(seq 1 30); do
+            HOST=$(grep -oE 'https://[a-zA-Z0-9-]+\.trycloudflare\.com' "$WORKDIR/cf.log" | head -n1 | sed 's|https://||' || true)
+            [ -n "$HOST" ] && break
+            sleep 1
+          done
+
+          if [ -z "$HOST" ]; then
+            echo "Failed to acquire Cloudflare quick tunnel URL."
+            cat "$WORKDIR/cf.log"
+            exit 1
+          fi
+
+          EGRESS_IP=$(curl -4 -s --max-time 5 https://ifconfig.me || echo "unknown")
+          ENC_PATH=$(python3 -c "import urllib.parse, sys; print(urllib.parse.quote(sys.argv[1], safe=''))" "$WS_PATH")
+          VLESS_URI="vless://${UUID}@${HOST}:443?encryption=none&security=tls&sni=${HOST}&fp=chrome&type=ws&host=${HOST}&path=${ENC_PATH}#GitHub-ZeroStorage"
+
+          {
+            echo "## Zero-Storage VPN Node Active"
+            echo "- **Nothing was saved to GitHub.** Keys exist only in runner RAM."
+            echo "- **Runner Egress IPv4:** \`$EGRESS_IP\`"
+            echo "- **Tunnel Host:** \`$HOST\`"
+            echo ""
+            echo "### Copy into v2rayNG / Hiddify / Nekobox / Streisand:"
+            echo "\`\`\`text"
+            echo "$VLESS_URI"
+            echo "\`\`\`"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+          echo "Tunnel active for ${{ github.event.inputs.duration_minutes }} minutes."
+          sleep "$(( ${{ github.event.inputs.duration_minutes }} * 60 ))"

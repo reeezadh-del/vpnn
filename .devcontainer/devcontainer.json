@@ -1,0 +1,18 @@
+{
+  "name": "GitVPN Zero-Storage Studio",
+  "image": "mcr.microsoft.com/devcontainers/base:ubuntu",
+  "features": {
+    "ghcr.io/devcontainers/features/node:1": {
+      "version": "22"
+    }
+  },
+  "forwardPorts": [3000],
+  "portsAttributes": {
+    "3000": {
+      "label": "GitVPN Studio UI",
+      "onAutoForward": "openBrowser"
+    }
+  },
+  "postCreateCommand": "npm install",
+  "postStartCommand": "bash vpn/scripts/start-zero-storage-vpn.sh & npm run dev"
+}
