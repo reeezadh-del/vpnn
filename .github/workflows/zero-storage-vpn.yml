@@ -34,6 +34,11 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           CF_TOKEN: ${{ secrets.CLOUDFLARE_TUNNEL_TOKEN }}
           CF_DOMAIN: ${{ vars.CLOUDFLARE_DOMAIN }}
+          GH_REPO: ${{ github.repository }}
+          GH_SHA: ${{ github.sha }}
+          IS_PRIVATE: ${{ github.event.repository.private }}
+          INPUT_DURATION_MINS: ${{ inputs.duration_minutes || '180' }}
+          INPUT_IDLE_MINS: ${{ inputs.idle_timeout_minutes || '15' }}
         run: |
           set -euo pipefail
           umask 077
@@ -611,14 +616,14 @@ jobs:
           printf "%b" "$LINKS" > "$WORKDIR/vless_uri.txt"
 
           # 9. Publish verified multi-protocol links to GitHub Releases & Summary
-          SUB_URL="https://github.com/${{ github.repository }}/releases/download/vpn-live/sub.txt"
+          SUB_URL="https://github.com/${GH_REPO}/releases/download/vpn-live/sub.txt"
           base64 -w 0 "$WORKDIR/vless_uri.txt" > "$WORKDIR/sub.txt"
           SUB_SHA512=$(openssl dgst -sha512 "$WORKDIR/sub.txt" | awk '{print $NF}')
-          IS_PRIVATE="${{ github.event.repository.private }}"
+          IS_PRIVATE="${IS_PRIVATE:-false}"
 
           RELEASE_OK=1
           if ! gh release view vpn-live >/dev/null 2>&1; then
-            if ! gh release create vpn-live --target "${{ github.sha }}" --title "Live VPN Subscription" --notes "Initializing live VPN subscription..." >/dev/null 2>&1; then
+            if ! gh release create vpn-live --target "${GH_SHA}" --title "Live VPN Subscription" --notes "Initializing live VPN subscription..." >/dev/null 2>&1; then
               RELEASE_OK=0
               echo "[WARN] Could not create Release vpn-live. Enable Settings -> Actions -> General -> Workflow permissions -> Read and write."
             fi
@@ -684,12 +689,12 @@ jobs:
           echo "============================================================"
 
           # 10. Keep alive & monitor active connections across all protocol ports
-          MAX_MINS="${{ inputs.duration_minutes || '180' }}"
+          MAX_MINS="${INPUT_DURATION_MINS:-180}"
           if ! [[ "$MAX_MINS" =~ ^[0-9]+$ ]] || [ "$MAX_MINS" -lt 10 ] || [ "$MAX_MINS" -gt 350 ]; then
             MAX_MINS=180
           fi
 
-          IDLE_MINS="${{ inputs.idle_timeout_minutes || '15' }}"
+          IDLE_MINS="${INPUT_IDLE_MINS:-15}"
           if ! [[ "$IDLE_MINS" =~ ^[0-9]+$ ]] || [ "$IDLE_MINS" -lt 5 ] || [ "$IDLE_MINS" -gt 60 ]; then
             IDLE_MINS=15
           fi
