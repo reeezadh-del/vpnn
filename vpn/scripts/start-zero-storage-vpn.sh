@@ -5,9 +5,14 @@ RUNTIME_DIR="/tmp/gitvpn-runtime"
 LOCAL_PORT="${LOCAL_PORT:-10086}"
 mkdir -p "$RUNTIME_DIR"
 
+if ! command -v unzip >/dev/null 2>&1; then
+  sudo apt-get update -qq && sudo apt-get install -y -qq unzip >/dev/null
+fi
+
 # Generate fresh ephemeral credentials in /tmp (never stored in Git)
 UUID=$(cat /proc/sys/kernel/random/uuid)
-WS_PATH="/ws-$(head -c 6 /dev/urandom | od -An -tx1 | tr -d ' \n')"
+WS_SLUG="ws-$(head -c 6 /dev/urandom | od -An -tx1 | tr -d ' \n')"
+WS_PATH="/${WS_SLUG}"
 
 if [ ! -x "$RUNTIME_DIR/xray" ]; then
   echo "[gitvpn] Downloading Xray-core into /tmp..."
@@ -62,8 +67,7 @@ done
 EGRESS_IP=$(curl -4 -s --max-time 5 https://ifconfig.me || echo "unknown")
 
 if [ -n "$HOST" ]; then
-  ENC_PATH=$(python3 -c "import urllib.parse, sys; print(urllib.parse.quote(sys.argv[1], safe=''))" "$WS_PATH" 2>/dev/null || echo "$WS_PATH")
-  VLESS_URI="vless://${UUID}@${HOST}:443?encryption=none&security=tls&sni=${HOST}&fp=chrome&type=ws&host=${HOST}&path=${ENC_PATH}#GitHub-Codespace"
+  VLESS_URI="vless://${UUID}@${HOST}:443?encryption=none&security=tls&sni=${HOST}&fp=chrome&type=ws&host=${HOST}&path=%2F${WS_SLUG}#GitHub-Codespace"
 
   mkdir -p public
   cat <<JSON > public/runtime-tunnel.json

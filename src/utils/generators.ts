@@ -40,15 +40,32 @@ export function generateRepoFiles(config: VpnConfigState): GeneratedRepoFile[] {
   const workflowContent = `name: Run Zero-Storage VPN Node
 
 on:
+  push:
+    branches:
+      - main
+      - master
   workflow_dispatch:
     inputs:
       duration_minutes:
-        description: 'مدت زمان فعال ماندن تونل (دقیقه، حداکثر 350)'
+        description: 'Duration in minutes (10-350)'
         required: true
         default: '${duration}'
 
 jobs:
+  verify-ready:
+    if: github.event_name == 'push'
+    name: Ready Check
+    runs-on: ubuntu-latest
+    steps:
+      - name: Workflow Ready Notice
+        run: |
+          {
+            echo "## Zero-Storage VPN Workflow is Ready"
+            echo "Go to **Actions -> Run Zero-Storage VPN Node -> Run workflow** to launch a live tunnel."
+          } >> "$GITHUB_STEP_SUMMARY"
+
   ephemeral-vpn:
+    if: github.event_name == 'workflow_dispatch'
     name: Ephemeral Xray + Cloudflare Tunnel
     runs-on: ubuntu-latest
     timeout-minutes: 355
@@ -60,7 +77,8 @@ jobs:
           mkdir -p "$WORKDIR"
 
           UUID=$(cat /proc/sys/kernel/random/uuid)
-          WS_PATH="/ws-$(head -c 6 /dev/urandom | od -An -tx1 | tr -d ' \\n')"
+          WS_SLUG="ws-$(head -c 6 /dev/urandom | od -An -tx1 | tr -d ' \\n')"
+          WS_PATH="/\${WS_SLUG}"
           LOCAL_PORT=${config.localPort}
 
           curl -fsSL -o "$WORKDIR/xray.zip" https://github.com/XTLS/Xray-core/releases/latest/download/Xray-linux-64.zip
@@ -103,12 +121,18 @@ jobs:
             sleep 1
           done
 
+          if [ -z "$HOST" ]; then
+            echo "Failed to acquire Cloudflare quick tunnel URL."
+            cat "$WORKDIR/cf.log"
+            exit 1
+          fi
+
           EGRESS_IP=$(curl -4 -s --max-time 5 https://ifconfig.me || echo "unknown")
-          ENC_PATH=$(python3 -c "import urllib.parse, sys; print(urllib.parse.quote(sys.argv[1], safe=''))" "$WS_PATH")
-          VLESS_URI="vless://\${UUID}@\${HOST}:443?encryption=none&security=tls&sni=\${HOST}&fp=chrome&type=ws&host=\${HOST}&path=\${ENC_PATH}#GitHub-ZeroStorage"
+          VLESS_URI="vless://\${UUID}@\${HOST}:443?encryption=none&security=tls&sni=\${HOST}&fp=chrome&type=ws&host=\${HOST}&path=%2F\${WS_SLUG}#GitHub-ZeroStorage"
 
           {
             echo "## Zero-Storage VPN Node Active"
+            echo "- **Nothing was saved to GitHub.** Keys exist only in runner RAM."
             echo "- **Runner Egress IPv4:** \\\`$EGRESS_IP\\\`"
             echo "- **Tunnel Host:** \\\`$HOST\\\`"
             echo "\`\`\`text"
@@ -116,7 +140,12 @@ jobs:
             echo "\`\`\`"
           } >> "$GITHUB_STEP_SUMMARY"
 
-          sleep "$(( \${{ github.event.inputs.duration_minutes }} * 60 ))"
+          MINS="\${{ inputs.duration_minutes }}"
+          if ! [[ "$MINS" =~ ^[0-9]+$ ]] || [ "$MINS" -lt 10 ] || [ "$MINS" -gt 350 ]; then
+            MINS=${duration}
+          fi
+          echo "Tunnel active for $MINS minutes."
+          sleep "$(( MINS * 60 ))"
 `;
 
   const startScriptContent = `#!/usr/bin/env bash
