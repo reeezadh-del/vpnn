@@ -12,27 +12,12 @@ on:
         required: true
         default: '180'
 
-jobs:
-  verify-ready:
-    if: github.event_name == 'push'
-    name: Ready Check
-    runs-on: ubuntu-latest
-    steps:
-      - name: Workflow Ready Notice
-        run: |
-          {
-            echo "## ورک‌فلو آماده اجراست (برای دریافت لینک VPN مراحل زیر را بزنید)"
-            echo ""
-            echo "1. وارد تب **Actions** شوید."
-            echo "2. از لیست ورک‌فلوها روی **Run Zero-Storage VPN Node** بزنید."
-            echo "3. دکمه **Run workflow** را بزنید و حدود ۱۵ ثانیه صبر کنید تا لینک \`vless://\` در بخش **Summary** ظاهر شود."
-            echo ""
-            echo "---"
-            echo "Go to **Actions -> Run Zero-Storage VPN Node -> Run workflow** and wait ~15s for the \`vless://\` link in **Summary**."
-          } >> "$GITHUB_STEP_SUMMARY"
+concurrency:
+  group: zero-storage-vpn-node
+  cancel-in-progress: true
 
+jobs:
   ephemeral-vpn:
-    if: github.event_name == 'workflow_dispatch'
     name: Ephemeral Xray + Cloudflare Tunnel
     runs-on: ubuntu-latest
     timeout-minutes: 355
@@ -82,7 +67,7 @@ jobs:
           setsid nohup "$WORKDIR/cloudflared" tunnel --no-autoupdate --url "http://127.0.0.1:$LOCAL_PORT" </dev/null >"$WORKDIR/cf.log" 2>&1 &
 
           HOST=""
-          for i in $(seq 1 30); do
+          for i in $(seq 1 35); do
             HOST=$(grep -oE 'https://[a-zA-Z0-9-]+\.trycloudflare\.com' "$WORKDIR/cf.log" | head -n1 | sed 's|https://||' || true)
             [ -n "$HOST" ] && break
             sleep 1
@@ -118,7 +103,18 @@ jobs:
           echo "Active VPN Link:"
           cat "$WORKDIR/vless_uri.txt"
 
-          MINS="${{ inputs.duration_minutes }}"
+          if ! pgrep -f "$WORKDIR/xray" >/dev/null; then
+            echo "ERROR: xray process stopped:"
+            cat "$WORKDIR/xray.log"
+            exit 1
+          fi
+          if ! pgrep -f "$WORKDIR/cloudflared" >/dev/null; then
+            echo "ERROR: cloudflared process stopped:"
+            cat "$WORKDIR/cf.log"
+            exit 1
+          fi
+
+          MINS="${{ inputs.duration_minutes || '180' }}"
           if ! [[ "$MINS" =~ ^[0-9]+$ ]] || [ "$MINS" -lt 10 ] || [ "$MINS" -gt 350 ]; then
             MINS=180
           fi
