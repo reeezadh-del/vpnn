@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useState } from 'react';
+import { decryptVaultString, encryptVaultString } from './utils/crypto';
 
 type VpnStatus = 'checking' | 'connected' | 'disconnected';
 
@@ -12,7 +13,28 @@ interface IpInfo {
   country: string | null;
 }
 
-const LAST_IP_STORAGE_KEY = 'dh-last-vpn-ip';
+const LAST_IP_CIPHER_KEY = 'dh-last-vpn-ip-enc-v1';
+const LEGACY_PLAINTEXT_KEY = 'dh-last-vpn-ip';
+
+const IPV4_REGEX =
+  /^(25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)(\.(25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)){3}$/;
+const IPV6_REGEX = /^[0-9a-fA-F:]{2,45}$/;
+const COUNTRY_REGEX = /^[A-Z]{2}$/;
+
+function sanitizeIp(raw: unknown): string | null {
+  if (typeof raw !== 'string') return null;
+  const trimmed = raw.trim();
+  if (IPV4_REGEX.test(trimmed) || (trimmed.includes(':') && IPV6_REGEX.test(trimmed))) {
+    return trimmed;
+  }
+  return null;
+}
+
+function sanitizeCountry(raw: unknown): string | null {
+  if (typeof raw !== 'string') return null;
+  const upper = raw.trim().toUpperCase();
+  return COUNTRY_REGEX.test(upper) ? upper : null;
+}
 
 async function probeEndpoint(url: string, timeoutMs = 4000): Promise<boolean> {
   const controller = new AbortController();
@@ -21,6 +43,8 @@ async function probeEndpoint(url: string, timeoutMs = 4000): Promise<boolean> {
     await fetch(url, {
       mode: 'no-cors',
       cache: 'no-store',
+      credentials: 'omit',
+      referrerPolicy: 'no-referrer',
       signal: controller.signal,
     });
     return true;
@@ -37,13 +61,15 @@ async function detectIpInfo(timeoutMs = 4000): Promise<IpInfo> {
   try {
     const res = await fetch(`https://api.country.is/?t=${Date.now()}`, {
       cache: 'no-store',
+      credentials: 'omit',
+      referrerPolicy: 'no-referrer',
       signal: controller.signal,
     });
     if (!res.ok) return { ip: null, country: null };
     const data = (await res.json()) as CountryApiResponse;
     return {
-      ip: data.ip ? data.ip.trim() : null,
-      country: data.country ? data.country.toUpperCase() : null,
+      ip: sanitizeIp(data.ip),
+      country: sanitizeCountry(data.country),
     };
   } catch {
     return { ip: null, country: null };
@@ -56,13 +82,40 @@ export default function App() {
   const [status, setStatus] = useState<VpnStatus>('checking');
   const [currentIp, setCurrentIp] = useState<string | null>(null);
   const [country, setCountry] = useState<string | null>(null);
-  const [previousIp, setPreviousIp] = useState<string | null>(() => {
+  const [previousIp, setPreviousIp] = useState<string | null>(null);
+
+  useEffect(() => {
+    let active = true;
+    (async () => {
+      try {
+        // Purge any legacy unencrypted storage key
+        localStorage.removeItem(LEGACY_PLAINTEXT_KEY);
+        const cipher = localStorage.getItem(LAST_IP_CIPHER_KEY);
+        if (!cipher) return;
+        const plain = await decryptVaultString(cipher);
+        const validIp = sanitizeIp(plain);
+        if (active && validIp) {
+          setPreviousIp(validIp);
+        }
+      } catch {
+        // Ignore storage errors
+      }
+    })();
+    return () => {
+      active = false;
+    };
+  }, []);
+
+  const persistEncryptedIp = useCallback(async (ip: string) => {
     try {
-      return localStorage.getItem(LAST_IP_STORAGE_KEY);
+      const cipher = await encryptVaultString(ip);
+      if (cipher) {
+        localStorage.setItem(LAST_IP_CIPHER_KEY, cipher);
+      }
     } catch {
-      return null;
+      // Ignore storage errors
     }
-  });
+  }, []);
 
   const checkConnection = useCallback(async () => {
     if (typeof navigator !== 'undefined' && !navigator.onLine) {
@@ -95,18 +148,14 @@ export default function App() {
       if (ipInfo.ip) {
         setCurrentIp(ipInfo.ip);
         setPreviousIp(ipInfo.ip);
-        try {
-          localStorage.setItem(LAST_IP_STORAGE_KEY, ipInfo.ip);
-        } catch {
-          // Ignore storage error
-        }
+        void persistEncryptedIp(ipInfo.ip);
       }
       return;
     }
 
     setStatus('disconnected');
     setCurrentIp(null);
-  }, []);
+  }, [persistEncryptedIp]);
 
   useEffect(() => {
     checkConnection();
