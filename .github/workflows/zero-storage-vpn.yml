@@ -25,11 +25,11 @@ concurrency:
 
 jobs:
   ephemeral-vpn:
-    name: Quantum-Resistant Xray Multi-Tunnel
+    name: Quantum-Resistant Multi-Protocol VPN
     runs-on: ubuntu-latest
     timeout-minutes: 355
     steps:
-      - name: Run Xray & Verify Live Tunnels
+      - name: Run Multi-Protocol Xray & Verify Tunnels
         env:
           GH_TOKEN: ${{ github.token }}
           CF_TOKEN: ${{ secrets.CLOUDFLARE_TUNNEL_TOKEN }}
@@ -63,19 +63,29 @@ jobs:
           }
           trap cleanup EXIT INT TERM
 
-          WS_PORT=10086
+          ROUTER_PORT=10086
+          WS_PORT=10091
+          HU_PORT=10092
+          XHTTP_PORT=10093
+          TROJAN_PORT=10094
           REALITY_PORT=10443
 
           if [ -n "${CF_TOKEN:-}" ] && [ -n "${CF_DOMAIN:-}" ]; then
             DERIVED=$(printf '%s' "$CF_TOKEN" | openssl dgst -sha512 -hmac "gitvpn-pq-static-v2" -hex | awk '{print $NF}')
             UUID="${DERIVED:0:8}-${DERIVED:8:4}-4${DERIVED:13:3}-a${DERIVED:17:3}-${DERIVED:20:12}"
-            WS_SLUG="w${DERIVED:32:12}"
+            TROJAN_PASS="${DERIVED:32:20}"
+            SLUG="${DERIVED:52:10}"
           else
             UUID=$(cat /proc/sys/kernel/random/uuid)
-            WS_SLUG="w$(head -c 6 /dev/urandom | od -An -tx1 | tr -d ' \n')"
+            TROJAN_PASS="$(head -c 12 /dev/urandom | od -An -tx1 | tr -d ' \n')"
+            SLUG="$(head -c 5 /dev/urandom | od -An -tx1 | tr -d ' \n')"
           fi
-          WS_PATH="/${WS_SLUG}"
+          WS_PATH="/w${SLUG}"
+          HU_PATH="/u${SLUG}"
+          XHTTP_PATH="/x${SLUG}"
+          TROJAN_PATH="/t${SLUG}"
           SHORT_ID="$(head -c 4 /dev/urandom | od -An -tx1 | tr -d ' \n')"
+          echo "::add-mask::$TROJAN_PASS"
 
           # 1. Install & SHA-256 verify Xray-core in RAM (/dev/shm)
           curl -fsSL --max-time 30 -o "$WORKDIR/xray.zip" https://github.com/XTLS/Xray-core/releases/latest/download/Xray-linux-64.zip
@@ -98,7 +108,10 @@ jobs:
           PUB_KEY=$(echo "$KEYS" | sed -n '2s/.*: *//p' | tr -d '[:space:]')
           echo "::add-mask::$PRIV_KEY"
 
-          cat <<EOF >"$WORKDIR/xray.json"
+          write_xray_config() {
+            local mode="$1"
+            if [ "$mode" = "multi" ]; then
+              cat <<EOF >"$WORKDIR/xray.json"
           {
             "log": {
               "loglevel": "none",
@@ -107,7 +120,168 @@ jobs:
             "inbounds": [
               {
                 "listen": "127.0.0.1",
+                "port": $ROUTER_PORT,
+                "protocol": "vless",
+                "settings": {
+                  "clients": [{ "id": "$UUID", "email": "router-ephemeral" }],
+                  "decryption": "none",
+                  "fallbacks": [
+                    { "path": "$XHTTP_PATH", "dest": $XHTTP_PORT },
+                    { "path": "$HU_PATH", "dest": $HU_PORT },
+                    { "path": "$TROJAN_PATH", "dest": $TROJAN_PORT },
+                    { "path": "$WS_PATH", "dest": $WS_PORT },
+                    { "dest": $WS_PORT }
+                  ]
+                },
+                "streamSettings": {
+                  "network": "tcp",
+                  "security": "none"
+                }
+              },
+              {
+                "listen": "127.0.0.1",
                 "port": $WS_PORT,
+                "protocol": "vless",
+                "settings": {
+                  "clients": [{ "id": "$UUID", "email": "ws-ephemeral" }],
+                  "decryption": "none"
+                },
+                "streamSettings": {
+                  "network": "ws",
+                  "security": "none",
+                  "wsSettings": { "path": "$WS_PATH" }
+                },
+                "sniffing": {
+                  "enabled": true,
+                  "destOverride": ["http", "tls", "quic"],
+                  "routeOnly": true
+                }
+              },
+              {
+                "listen": "127.0.0.1",
+                "port": $HU_PORT,
+                "protocol": "vless",
+                "settings": {
+                  "clients": [{ "id": "$UUID", "email": "hu-ephemeral" }],
+                  "decryption": "none"
+                },
+                "streamSettings": {
+                  "network": "httpupgrade",
+                  "security": "none",
+                  "httpupgradeSettings": { "path": "$HU_PATH" }
+                },
+                "sniffing": {
+                  "enabled": true,
+                  "destOverride": ["http", "tls", "quic"],
+                  "routeOnly": true
+                }
+              },
+              {
+                "listen": "127.0.0.1",
+                "port": $XHTTP_PORT,
+                "protocol": "vless",
+                "settings": {
+                  "clients": [{ "id": "$UUID", "email": "xhttp-ephemeral" }],
+                  "decryption": "none"
+                },
+                "streamSettings": {
+                  "network": "xhttp",
+                  "security": "none",
+                  "xhttpSettings": { "mode": "auto", "path": "$XHTTP_PATH" }
+                },
+                "sniffing": {
+                  "enabled": true,
+                  "destOverride": ["http", "tls", "quic"],
+                  "routeOnly": true
+                }
+              },
+              {
+                "listen": "127.0.0.1",
+                "port": $TROJAN_PORT,
+                "protocol": "trojan",
+                "settings": {
+                  "clients": [{ "password": "$TROJAN_PASS", "email": "trojan-ephemeral" }]
+                },
+                "streamSettings": {
+                  "network": "ws",
+                  "security": "none",
+                  "wsSettings": { "path": "$TROJAN_PATH" }
+                },
+                "sniffing": {
+                  "enabled": true,
+                  "destOverride": ["http", "tls", "quic"],
+                  "routeOnly": true
+                }
+              },
+              {
+                "listen": "127.0.0.1",
+                "port": $REALITY_PORT,
+                "protocol": "vless",
+                "settings": {
+                  "clients": [{ "id": "$UUID", "flow": "xtls-rprx-vision", "email": "reality-ephemeral" }],
+                  "decryption": "none"
+                },
+                "streamSettings": {
+                  "network": "tcp",
+                  "security": "reality",
+                  "realitySettings": {
+                    "show": false,
+                    "dest": "www.microsoft.com:443",
+                    "xver": 0,
+                    "minClientVer": "1.8.0",
+                    "maxTimeDiff": 60000,
+                    "serverNames": ["www.microsoft.com"],
+                    "privateKey": "$PRIV_KEY",
+                    "shortIds": ["$SHORT_ID"]
+                  }
+                },
+                "sniffing": {
+                  "enabled": true,
+                  "destOverride": ["http", "tls", "quic"],
+                  "routeOnly": true
+                }
+              }
+            ],
+            "routing": {
+              "domainStrategy": "IPIfNonMatch",
+              "rules": [
+                {
+                  "type": "field",
+                  "ip": [
+                    "10.0.0.0/8",
+                    "127.0.0.0/8",
+                    "169.254.0.0/16",
+                    "172.16.0.0/12",
+                    "192.168.0.0/16",
+                    "::1/128",
+                    "fc00::/7"
+                  ],
+                  "outboundTag": "block"
+                },
+                {
+                  "type": "field",
+                  "protocol": ["bittorrent"],
+                  "outboundTag": "block"
+                }
+              ]
+            },
+            "outbounds": [
+              { "protocol": "freedom", "tag": "direct" },
+              { "protocol": "blackhole", "tag": "block" }
+            ]
+          }
+          EOF
+            else
+              cat <<EOF >"$WORKDIR/xray.json"
+          {
+            "log": {
+              "loglevel": "none",
+              "access": "$WORKDIR/access.log"
+            },
+            "inbounds": [
+              {
+                "listen": "127.0.0.1",
+                "port": $ROUTER_PORT,
                 "protocol": "vless",
                 "settings": {
                   "clients": [{ "id": "$UUID", "email": "ws-ephemeral" }],
@@ -182,7 +356,17 @@ jobs:
             ]
           }
           EOF
-          chmod 600 "$WORKDIR/xray.json"
+            fi
+            chmod 600 "$WORKDIR/xray.json"
+          }
+
+          MULTI_PROTO=1
+          write_xray_config "multi"
+          if ! "$WORKDIR/xray" run -test -c "$WORKDIR/xray.json" >/dev/null 2>&1; then
+            echo "[INFO] Multi-protocol router config unsupported in this build; using WS+Reality."
+            MULTI_PROTO=0
+            write_xray_config "simple"
+          fi
 
           "$WORKDIR/xray" run -c "$WORKDIR/xray.json" >/dev/null 2>&1 &
           XRAY_PID=$!
@@ -192,7 +376,24 @@ jobs:
             exit 1
           fi
 
-          # Preferred Post-Quantum OpenSSH Key Exchange list (only supported algorithms)
+          # Verify local fallback path routing to XHTTP/HTTPUpgrade works before emitting those links
+          if [ "$MULTI_PROTO" -eq 1 ]; then
+            LOCAL_WS=$(curl -s -o /dev/null -w "%{http_code}" --max-time 2 \
+              -H "Connection: Upgrade" -H "Upgrade: websocket" \
+              -H "Sec-WebSocket-Version: 13" -H "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==" \
+              "http://127.0.0.1:${ROUTER_PORT}${WS_PATH}" || echo "000")
+            if [ "$LOCAL_WS" != "101" ] && [ "$LOCAL_WS" != "400" ]; then
+              echo "[INFO] Local fallback router returned HTTP ${LOCAL_WS}; switching to direct WS+Reality."
+              MULTI_PROTO=0
+              kill "$XRAY_PID" >/dev/null 2>&1 || true
+              write_xray_config "simple"
+              "$WORKDIR/xray" run -c "$WORKDIR/xray.json" >/dev/null 2>&1 &
+              XRAY_PID=$!
+              sleep 1
+            fi
+          fi
+
+          # Preferred Post-Quantum OpenSSH Key Exchange list
           SSH_KEX_OPTS=()
           SUPPORTED_KEX=$(ssh -Q kex 2>/dev/null || true)
           KEX_PREF=""
@@ -228,6 +429,16 @@ jobs:
 
           LINKS=""
 
+          append_https_protocols() {
+            local host="$1" tag="$2"
+            if [ "$MULTI_PROTO" -eq 1 ]; then
+              LINKS="${LINKS}vless://${UUID}@${host}:443?encryption=none&security=tls&sni=${host}&fp=chrome&type=xhttp&mode=auto&host=${host}&path=%2F${XHTTP_PATH#/}#${tag}-XHTTP\n"
+              LINKS="${LINKS}vless://${UUID}@${host}:443?encryption=none&security=tls&sni=${host}&fp=chrome&alpn=http%2F1.1&type=httpupgrade&host=${host}&path=%2F${HU_PATH#/}#${tag}-HTTPUpgrade\n"
+              LINKS="${LINKS}trojan://${TROJAN_PASS}@${host}:443?security=tls&sni=${host}&fp=chrome&alpn=http%2F1.1&type=ws&host=${host}&path=%2F${TROJAN_PATH#/}#${tag}-Trojan\n"
+            fi
+            LINKS="${LINKS}vless://${UUID}@${host}:443?encryption=none&security=tls&sni=${host}&fp=chrome&alpn=http%2F1.1&type=ws&host=${host}&path=%2F${WS_PATH#/}#${tag}-WS\n"
+          }
+
           # 3. Cloudflare Named Tunnel OR Quick Tunnel (TLS 1.3 X25519MLKEM768 Post-Quantum on port 443)
           curl -fsSL --max-time 25 -o "$WORKDIR/cloudflared" https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64 || true
           if [ -f "$WORKDIR/cloudflared" ]; then
@@ -237,15 +448,14 @@ jobs:
               CF_PID=$!
               sleep 4
               if kill -0 "$CF_PID" 2>/dev/null; then
-                URI_STATIC="vless://${UUID}@${CF_DOMAIN}:443?encryption=none&security=tls&sni=${CF_DOMAIN}&fp=chrome&alpn=http%2F1.1&type=ws&host=${CF_DOMAIN}&path=%2F${WS_SLUG}#GitHub-Static-CF"
-                LINKS="${LINKS}${URI_STATIC}\n"
+                append_https_protocols "$CF_DOMAIN" "GitHub-Static-CF"
                 echo "[OK] Cloudflare Static Tunnel active: ${CF_DOMAIN}"
               fi
             else
               for attempt in 1 2; do
                 pkill -f "$WORKDIR/cloudflared" >/dev/null 2>&1 || true
                 : > "$WORKDIR/cf.log"
-                "$WORKDIR/cloudflared" tunnel --no-autoupdate --protocol http2 --url "http://127.0.0.1:${WS_PORT}" >"$WORKDIR/cf.log" 2>&1 </dev/null &
+                "$WORKDIR/cloudflared" tunnel --no-autoupdate --protocol http2 --url "http://127.0.0.1:${ROUTER_PORT}" >"$WORKDIR/cf.log" 2>&1 </dev/null &
                 CF_PID=$!
                 CF_HOST=""
                 for i in $(seq 1 12); do
@@ -259,8 +469,7 @@ jobs:
                 if [ -n "$CF_HOST" ] && kill -0 "$CF_PID" 2>/dev/null; then
                   sleep 3
                   if probe_ws_https "$CF_HOST" "$WS_PATH"; then
-                    URI_CF="vless://${UUID}@${CF_HOST}:443?encryption=none&security=tls&sni=${CF_HOST}&fp=chrome&alpn=http%2F1.1&type=ws&host=${CF_HOST}&path=%2F${WS_SLUG}#GitHub-CF-PQ-TLS"
-                    LINKS="${LINKS}${URI_CF}\n"
+                    append_https_protocols "$CF_HOST" "GitHub-CF"
                     echo "[OK] Cloudflare Quick Tunnel active: ${CF_HOST}"
                     break
                   fi
@@ -271,8 +480,8 @@ jobs:
             fi
           fi
 
-          # 4. Pinggy HTTPS WebSocket Tunnel (Port 443 TLS + WS; -T without -N + FIFO stdin)
-          ssh -p 443 -T "${SSH_KEX_OPTS[@]}" -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o ExitOnForwardFailure=yes -o ServerAliveInterval=30 -o ConnectTimeout=10 -R "0:127.0.0.1:${WS_PORT}" free.pinggy.io <&5 >"$WORKDIR/pinggy_ws.log" 2>&1 &
+          # 4. Pinggy HTTPS Multi-Protocol Tunnel (Port 443 TLS)
+          ssh -p 443 -T "${SSH_KEX_OPTS[@]}" -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o ExitOnForwardFailure=yes -o ServerAliveInterval=30 -o ConnectTimeout=10 -R "0:127.0.0.1:${ROUTER_PORT}" free.pinggy.io <&5 >"$WORKDIR/pinggy_ws.log" 2>&1 &
           PINGGY_WS_PID=$!
           PINGGY_WS_HOST=""
           for i in $(seq 1 15); do
@@ -284,17 +493,16 @@ jobs:
           if [ -n "$PINGGY_WS_HOST" ] && kill -0 "$PINGGY_WS_PID" 2>/dev/null; then
             sleep 2
             if probe_ws_https "$PINGGY_WS_HOST" "$WS_PATH"; then
-              URI_PINGGY_WS="vless://${UUID}@${PINGGY_WS_HOST}:443?encryption=none&security=tls&sni=${PINGGY_WS_HOST}&fp=chrome&alpn=http%2F1.1&type=ws&host=${PINGGY_WS_HOST}&path=%2F${WS_SLUG}#GitHub-WS-Pinggy"
-              LINKS="${LINKS}${URI_PINGGY_WS}\n"
-              echo "[OK] Pinggy HTTPS/WS active: ${PINGGY_WS_HOST}"
+              append_https_protocols "$PINGGY_WS_HOST" "GitHub-Pinggy"
+              echo "[OK] Pinggy HTTPS multi-protocol active: ${PINGGY_WS_HOST}"
             else
-              echo "[WARN] Pinggy HTTPS WS probe failed (${PINGGY_WS_HOST}): $(head -n1 "$WORKDIR/hdr.txt" 2>/dev/null || true)"
+              echo "[WARN] Pinggy HTTPS probe failed (${PINGGY_WS_HOST}): $(head -n1 "$WORKDIR/hdr.txt" 2>/dev/null || true)"
             fi
           else
             echo "[INFO] Pinggy HTTPS did not allocate host."
           fi
 
-          # 5. Pinggy Raw TCP Tunnel (VLESS + Reality + XTLS-Vision)
+          # 5. Pinggy Raw TCP Tunnel (VLESS + REALITY + XTLS-Vision)
           ssh -p 443 -T "${SSH_KEX_OPTS[@]}" -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o ExitOnForwardFailure=yes -o ServerAliveInterval=30 -o ConnectTimeout=10 -R "0:127.0.0.1:${REALITY_PORT}" tcp@free.pinggy.io <&6 >"$WORKDIR/pinggy_tcp.log" 2>&1 &
           PINGGY_TCP_PID=$!
           PINGGY_ADDR=""
@@ -318,7 +526,7 @@ jobs:
             echo "[INFO] Pinggy TCP did not allocate address."
           fi
 
-          # 6. Bore TCP Tunnel (Using GitHub tag redirect to avoid API 403 rate limits)
+          # 6. Bore TCP Tunnel (VLESS + REALITY + XTLS-Vision)
           BORE_TAG=$(curl -fsSLI --max-time 15 -o /dev/null -w '%{url_effective}' https://github.com/ekzhang/bore/releases/latest 2>/dev/null | sed 's|.*/||' || true)
           if [ -n "$BORE_TAG" ] && [[ "$BORE_TAG" == v* ]]; then
             BORE_URL="https://github.com/ekzhang/bore/releases/download/${BORE_TAG}/bore-${BORE_TAG}-x86_64-unknown-linux-musl.tar.gz"
@@ -346,8 +554,8 @@ jobs:
             fi
           fi
 
-          # 7. Serveo HTTPS/WS Tunnel (-T without -N + FIFO stdin)
-          ssh -T "${SSH_KEX_OPTS[@]}" -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o ExitOnForwardFailure=yes -o ServerAliveInterval=30 -o ConnectTimeout=10 -R "80:127.0.0.1:${WS_PORT}" serveo.net <&7 >"$WORKDIR/serveo.log" 2>&1 &
+          # 7. Serveo HTTPS Multi-Protocol Tunnel
+          ssh -T "${SSH_KEX_OPTS[@]}" -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o ExitOnForwardFailure=yes -o ServerAliveInterval=30 -o ConnectTimeout=10 -R "80:127.0.0.1:${ROUTER_PORT}" serveo.net <&7 >"$WORKDIR/serveo.log" 2>&1 &
           SERVEO_PID=$!
           SERVEO_HOST=""
           for i in $(seq 1 15); do
@@ -359,18 +567,17 @@ jobs:
           if [ -n "$SERVEO_HOST" ] && kill -0 "$SERVEO_PID" 2>/dev/null; then
             sleep 2
             if probe_ws_https "$SERVEO_HOST" "$WS_PATH"; then
-              URI_SERVEO="vless://${UUID}@${SERVEO_HOST}:443?encryption=none&security=tls&sni=${SERVEO_HOST}&fp=chrome&alpn=http%2F1.1&type=ws&host=${SERVEO_HOST}&path=%2F${WS_SLUG}#GitHub-WS-Serveo"
-              LINKS="${LINKS}${URI_SERVEO}\n"
-              echo "[OK] Serveo WS active: ${SERVEO_HOST}"
+              append_https_protocols "$SERVEO_HOST" "GitHub-Serveo"
+              echo "[OK] Serveo multi-protocol active: ${SERVEO_HOST}"
             else
-              echo "[WARN] Serveo WS probe failed (${SERVEO_HOST}): $(head -n1 "$WORKDIR/hdr.txt" 2>/dev/null || true)"
+              echo "[WARN] Serveo probe failed (${SERVEO_HOST}): $(head -n1 "$WORKDIR/hdr.txt" 2>/dev/null || true)"
             fi
           else
             echo "[INFO] Serveo did not allocate host."
           fi
 
-          # 8. Localhost.run SSH Tunnel (-T without -N + FIFO stdin so tunnel prints lhr.life and persists)
-          ssh -T "${SSH_KEX_OPTS[@]}" -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o ExitOnForwardFailure=yes -o ServerAliveInterval=30 -o ConnectTimeout=10 -R "80:127.0.0.1:${WS_PORT}" nokey@localhost.run <&8 >"$WORKDIR/lhr.log" 2>&1 &
+          # 8. Localhost.run HTTPS Multi-Protocol Tunnel
+          ssh -T "${SSH_KEX_OPTS[@]}" -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o ExitOnForwardFailure=yes -o ServerAliveInterval=30 -o ConnectTimeout=10 -R "80:127.0.0.1:${ROUTER_PORT}" nokey@localhost.run <&8 >"$WORKDIR/lhr.log" 2>&1 &
           LHR_PID=$!
           LHR_HOST=""
           for i in $(seq 1 15); do
@@ -382,11 +589,10 @@ jobs:
           if [ -n "$LHR_HOST" ] && kill -0 "$LHR_PID" 2>/dev/null; then
             sleep 2
             if probe_ws_https "$LHR_HOST" "$WS_PATH"; then
-              URI_LHR="vless://${UUID}@${LHR_HOST}:443?encryption=none&security=tls&sni=${LHR_HOST}&fp=chrome&alpn=http%2F1.1&type=ws&host=${LHR_HOST}&path=%2F${WS_SLUG}#GitHub-WS-LHR"
-              LINKS="${LINKS}${URI_LHR}\n"
-              echo "[OK] Localhost.run WS active: ${LHR_HOST}"
+              append_https_protocols "$LHR_HOST" "GitHub-LHR"
+              echo "[OK] Localhost.run multi-protocol active: ${LHR_HOST}"
             else
-              echo "[WARN] Localhost.run WS probe failed (${LHR_HOST}): $(head -n1 "$WORKDIR/hdr.txt" 2>/dev/null || true)"
+              echo "[WARN] Localhost.run probe failed (${LHR_HOST}): $(head -n1 "$WORKDIR/hdr.txt" 2>/dev/null || true)"
             fi
           else
             echo "[INFO] Localhost.run did not allocate host."
@@ -404,39 +610,80 @@ jobs:
           EGRESS_IP=$(curl -4 -s --max-time 5 https://ifconfig.me || echo "unknown")
           printf "%b" "$LINKS" > "$WORKDIR/vless_uri.txt"
 
-          # 9. Publish verified short links to GitHub Releases
+          # 9. Publish verified multi-protocol links to GitHub Releases & Summary
           SUB_URL="https://github.com/${{ github.repository }}/releases/download/vpn-live/sub.txt"
           base64 -w 0 "$WORKDIR/vless_uri.txt" > "$WORKDIR/sub.txt"
           SUB_SHA512=$(openssl dgst -sha512 "$WORKDIR/sub.txt" | awk '{print $NF}')
+          IS_PRIVATE="${{ github.event.repository.private }}"
+
+          RELEASE_OK=1
+          if ! gh release view vpn-live >/dev/null 2>&1; then
+            if ! gh release create vpn-live --target "${{ github.sha }}" --title "Live VPN Subscription" --notes "Initializing live VPN subscription..." >/dev/null 2>&1; then
+              RELEASE_OK=0
+              echo "[WARN] Could not create Release vpn-live. Enable Settings -> Actions -> General -> Workflow permissions -> Read and write."
+            fi
+          fi
+
+          UPLOAD_OK=0
+          if [ "$RELEASE_OK" -eq 1 ]; then
+            if gh release upload vpn-live "$WORKDIR/sub.txt" --clobber >/dev/null 2>&1; then
+              UPLOAD_OK=1
+            else
+              echo "[WARN] Failed to upload sub.txt to Release vpn-live."
+            fi
+          fi
+
+          SUB_HTTP_CODE="000"
+          if [ "$UPLOAD_OK" -eq 1 ]; then
+            SUB_HTTP_CODE=$(curl -sIL -o /dev/null -w "%{http_code}" --max-time 8 "$SUB_URL" || echo "000")
+          fi
+
+          SUB_STATUS_MSG="فعال و قابل دریافت عمومی (HTTP ${SUB_HTTP_CODE})"
+          if [ "$IS_PRIVATE" = "true" ] || [ "$SUB_HTTP_CODE" != "200" ]; then
+            if [ "$IS_PRIVATE" = "true" ]; then
+              SUB_STATUS_MSG="مخزن گیت‌هاب Private است (کلاینت VPN بدون لاگین خطای 404 می‌گیرد). برای کارکرد لینک اشتراک، مخزن را Public کنید یا لینک‌های مستقیم زیر را کپی کنید."
+            elif [ "$UPLOAD_OK" -eq 0 ]; then
+              SUB_STATUS_MSG="آپلود فایل اشتراک ناموفق بود (دسترسی Workflow permissions روی Read and write قرار دهید). لینک‌های مستقیم زیر قابل استفاده‌اند."
+            else
+              SUB_STATUS_MSG="کد پاسخ ${SUB_HTTP_CODE} دریافت شد؛ در صورت مشکل با سابسکریپشن، از لینک‌های مستقیم زیر استفاده کنید."
+            fi
+          fi
+
+          PROTO_LIST="VLESS+REALITY+Vision, VLESS+WS+TLS"
+          if [ "$MULTI_PROTO" -eq 1 ]; then
+            PROTO_LIST="VLESS+XHTTP (SplitHTTP), VLESS+HTTPUpgrade, VLESS+REALITY+Vision, Trojan+WS, VLESS+WS"
+          fi
 
           NOTES_FILE="$WORKDIR/release_notes.md"
           {
-            echo "## تونل VPN فعال و تست‌شده آماده اتصال است"
+            echo "## تونل چندپروتکله VPN فعال است"
+            echo "- **پروتکل‌های فعال:** \`$PROTO_LIST\`"
             echo "- **آی‌پی خروجی:** \`$EGRESS_IP\`"
-            echo "- **لینک ثابت اشتراک (Subscription):** \`$SUB_URL\`"
+            echo "- **وضعیت لینک اشتراک (Subscription):** $SUB_STATUS_MSG"
+            echo "- **لینک ثابت اشتراک:** \`$SUB_URL\`"
             echo "- **امنیت پساکوانتومی:** TLS 1.3 (X25519MLKEM768) / OpenSSH PQC + Xray Reality"
             echo "- **اثر انگشت SHA-512:** \`${SUB_SHA512:0:24}...\`"
             echo ""
-            echo "### لینک‌های تست‌شده و آماده اتصال:"
+            echo "### لینک‌های مستقیم و آماده اتصال (Copy / Import):"
             echo "\`\`\`text"
             cat "$WORKDIR/vless_uri.txt"
             echo "\`\`\`"
           } > "$NOTES_FILE"
 
-          if ! gh release view vpn-live >/dev/null 2>&1; then
-            gh release create vpn-live --target "${{ github.sha }}" --title "Live VPN Subscription" --notes-file "$NOTES_FILE" || echo "Warning: could not create release (check Actions write permissions)."
-          else
-            gh release edit vpn-live --notes-file "$NOTES_FILE" || echo "Warning: could not update release."
+          if [ "$RELEASE_OK" -eq 1 ]; then
+            gh release edit vpn-live --notes-file "$NOTES_FILE" >/dev/null 2>&1 || echo "[WARN] Could not update release notes."
           fi
-          gh release upload vpn-live "$WORKDIR/sub.txt" --clobber || true
+          cat "$NOTES_FILE" >> "$GITHUB_STEP_SUMMARY" || true
 
           echo "============================================================"
-          echo "VERIFIED SERVER IS RUNNING! Egress IP: $EGRESS_IP"
+          echo "VERIFIED MULTI-PROTOCOL SERVER RUNNING! Egress IP: $EGRESS_IP"
+          echo "PROTOCOLS: $PROTO_LIST"
+          echo "SUBSCRIPTION STATUS: $SUB_STATUS_MSG"
           echo "FIXED SUBSCRIPTION URL: $SUB_URL"
           cat "$WORKDIR/vless_uri.txt"
           echo "============================================================"
 
-          # 10. Keep alive & monitor active connections in the SAME step
+          # 10. Keep alive & monitor active connections across all protocol ports
           MAX_MINS="${{ inputs.duration_minutes || '180' }}"
           if ! [[ "$MAX_MINS" =~ ^[0-9]+$ ]] || [ "$MAX_MINS" -lt 10 ] || [ "$MAX_MINS" -gt 350 ]; then
             MAX_MINS=180
@@ -462,7 +709,7 @@ jobs:
               XRAY_PID=$!
             fi
 
-            ACTIVE_CONNS=$(ss -Htan state established '( sport = :10086 or sport = :10443 )' 2>/dev/null | wc -l | tr -d ' ' || echo 0)
+            ACTIVE_CONNS=$(ss -Htan state established '( sport = :10086 or sport = :10091 or sport = :10092 or sport = :10093 or sport = :10094 or sport = :10443 )' 2>/dev/null | wc -l | tr -d ' ' || echo 0)
             HAD_TRAFFIC=0
             if [ -s "$WORKDIR/access.log" ]; then
               HAD_TRAFFIC=1

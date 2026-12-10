@@ -3,7 +3,11 @@ set -euo pipefail
 umask 077
 
 RUNTIME_DIR="/dev/shm/gitvpn-runtime"
-WS_PORT="${LOCAL_PORT:-10086}"
+ROUTER_PORT="${LOCAL_PORT:-10086}"
+WS_PORT=10091
+HU_PORT=10092
+XHTTP_PORT=10093
+TROJAN_PORT=10094
 REALITY_PORT=10443
 mkdir -p "$RUNTIME_DIR"
 chmod 700 "$RUNTIME_DIR"
@@ -13,8 +17,12 @@ if ! command -v unzip >/dev/null 2>&1; then
 fi
 
 UUID=$(cat /proc/sys/kernel/random/uuid)
-WS_SLUG="w$(head -c 6 /dev/urandom | od -An -tx1 | tr -d ' \n')"
-WS_PATH="/${WS_SLUG}"
+TROJAN_PASS="$(head -c 12 /dev/urandom | od -An -tx1 | tr -d ' \n')"
+SLUG="$(head -c 5 /dev/urandom | od -An -tx1 | tr -d ' \n')"
+WS_PATH="/w${SLUG}"
+HU_PATH="/u${SLUG}"
+XHTTP_PATH="/x${SLUG}"
+TROJAN_PATH="/t${SLUG}"
 SHORT_ID="$(head -c 4 /dev/urandom | od -An -tx1 | tr -d ' \n')"
 
 if [ ! -x "$RUNTIME_DIR/xray" ]; then
@@ -44,6 +52,26 @@ cat <<EOF >"$RUNTIME_DIR/xray.json"
   "inbounds": [
     {
       "listen": "127.0.0.1",
+      "port": $ROUTER_PORT,
+      "protocol": "vless",
+      "settings": {
+        "clients": [{ "id": "$UUID", "email": "router-ephemeral" }],
+        "decryption": "none",
+        "fallbacks": [
+          { "path": "$XHTTP_PATH", "dest": $XHTTP_PORT },
+          { "path": "$HU_PATH", "dest": $HU_PORT },
+          { "path": "$TROJAN_PATH", "dest": $TROJAN_PORT },
+          { "path": "$WS_PATH", "dest": $WS_PORT },
+          { "dest": $WS_PORT }
+        ]
+      },
+      "streamSettings": {
+        "network": "tcp",
+        "security": "none"
+      }
+    },
+    {
+      "listen": "127.0.0.1",
       "port": $WS_PORT,
       "protocol": "vless",
       "settings": {
@@ -54,6 +82,62 @@ cat <<EOF >"$RUNTIME_DIR/xray.json"
         "network": "ws",
         "security": "none",
         "wsSettings": { "path": "$WS_PATH" }
+      },
+      "sniffing": {
+        "enabled": true,
+        "destOverride": ["http", "tls", "quic"],
+        "routeOnly": true
+      }
+    },
+    {
+      "listen": "127.0.0.1",
+      "port": $HU_PORT,
+      "protocol": "vless",
+      "settings": {
+        "clients": [{ "id": "$UUID", "email": "hu-ephemeral" }],
+        "decryption": "none"
+      },
+      "streamSettings": {
+        "network": "httpupgrade",
+        "security": "none",
+        "httpupgradeSettings": { "path": "$HU_PATH" }
+      },
+      "sniffing": {
+        "enabled": true,
+        "destOverride": ["http", "tls", "quic"],
+        "routeOnly": true
+      }
+    },
+    {
+      "listen": "127.0.0.1",
+      "port": $XHTTP_PORT,
+      "protocol": "vless",
+      "settings": {
+        "clients": [{ "id": "$UUID", "email": "xhttp-ephemeral" }],
+        "decryption": "none"
+      },
+      "streamSettings": {
+        "network": "xhttp",
+        "security": "none",
+        "xhttpSettings": { "mode": "auto", "path": "$XHTTP_PATH" }
+      },
+      "sniffing": {
+        "enabled": true,
+        "destOverride": ["http", "tls", "quic"],
+        "routeOnly": true
+      }
+    },
+    {
+      "listen": "127.0.0.1",
+      "port": $TROJAN_PORT,
+      "protocol": "trojan",
+      "settings": {
+        "clients": [{ "password": "$TROJAN_PASS", "email": "trojan-ephemeral" }]
+      },
+      "streamSettings": {
+        "network": "ws",
+        "security": "none",
+        "wsSettings": { "path": "$TROJAN_PATH" }
       },
       "sniffing": {
         "enabled": true,
@@ -141,7 +225,21 @@ fi
 
 VLESS_URIS=""
 
-# Pinggy Raw TCP (VLESS + Reality) with persistent pipe stdin
+# Pinggy HTTPS multi-protocol (VLESS XHTTP + HTTPUpgrade + Trojan WS + VLESS WS)
+(while sleep 3600; do :; done) | nohup ssh -p 443 -T "${SSH_KEX_OPTS[@]}" -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o ExitOnForwardFailure=yes -o ServerAliveInterval=30 -R "0:127.0.0.1:${ROUTER_PORT}" free.pinggy.io >"$RUNTIME_DIR/pinggy_ws.log" 2>&1 &
+for i in $(seq 1 15); do
+  PINGGY_WS_HOST=$(grep -oE 'https://[a-zA-Z0-9.-]+\.(a\.free\.)?pinggy\.link' "$RUNTIME_DIR/pinggy_ws.log" | head -n1 | sed 's|https://||' || true)
+  if [ -n "$PINGGY_WS_HOST" ]; then
+    VLESS_URIS="${VLESS_URIS}vless://${UUID}@${PINGGY_WS_HOST}:443?encryption=none&security=tls&sni=${PINGGY_WS_HOST}&fp=chrome&type=xhttp&mode=auto&host=${PINGGY_WS_HOST}&path=%2F${XHTTP_PATH#/}#Codespace-XHTTP\n"
+    VLESS_URIS="${VLESS_URIS}vless://${UUID}@${PINGGY_WS_HOST}:443?encryption=none&security=tls&sni=${PINGGY_WS_HOST}&fp=chrome&alpn=http%2F1.1&type=httpupgrade&host=${PINGGY_WS_HOST}&path=%2F${HU_PATH#/}#Codespace-HTTPUpgrade\n"
+    VLESS_URIS="${VLESS_URIS}trojan://${TROJAN_PASS}@${PINGGY_WS_HOST}:443?security=tls&sni=${PINGGY_WS_HOST}&fp=chrome&alpn=http%2F1.1&type=ws&host=${PINGGY_WS_HOST}&path=%2F${TROJAN_PATH#/}#Codespace-Trojan\n"
+    VLESS_URIS="${VLESS_URIS}vless://${UUID}@${PINGGY_WS_HOST}:443?encryption=none&security=tls&sni=${PINGGY_WS_HOST}&fp=chrome&alpn=http%2F1.1&type=ws&host=${PINGGY_WS_HOST}&path=%2F${WS_PATH#/}#Codespace-WS\n"
+    break
+  fi
+  sleep 1
+done
+
+# Pinggy Raw TCP (VLESS + REALITY + XTLS-Vision)
 (while sleep 3600; do :; done) | nohup ssh -p 443 -T "${SSH_KEX_OPTS[@]}" -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o ExitOnForwardFailure=yes -o ServerAliveInterval=30 -R "0:127.0.0.1:${REALITY_PORT}" tcp@free.pinggy.io >"$RUNTIME_DIR/pinggy.log" 2>&1 &
 for i in $(seq 1 15); do
   PINGGY_ADDR=$(grep -oE 'tcp://[a-zA-Z0-9.-]+:[0-9]+' "$RUNTIME_DIR/pinggy.log" | head -n1 | sed 's|tcp://||' || true)
@@ -149,14 +247,14 @@ for i in $(seq 1 15); do
     PINGGY_HOST="${PINGGY_ADDR%%:*}"
     PINGGY_PORT="${PINGGY_ADDR##*:}"
     if timeout 4 bash -c "exec 9<>/dev/tcp/${PINGGY_HOST}/${PINGGY_PORT}" >/dev/null 2>&1; then
-      VLESS_URIS="${VLESS_URIS}vless://${UUID}@${PINGGY_HOST}:${PINGGY_PORT}?encryption=none&flow=xtls-rprx-vision&security=reality&sni=www.microsoft.com&fp=chrome&pbk=${PUB_KEY}&sid=${SHORT_ID}&type=tcp#GitHub-Codespace-Pinggy\n"
+      VLESS_URIS="${VLESS_URIS}vless://${UUID}@${PINGGY_HOST}:${PINGGY_PORT}?encryption=none&flow=xtls-rprx-vision&security=reality&sni=www.microsoft.com&fp=chrome&pbk=${PUB_KEY}&sid=${SHORT_ID}&type=tcp#Codespace-Reality\n"
       break
     fi
   fi
   sleep 1
 done
 
-# Bore TCP via tag redirect (avoids GitHub API rate limits)
+# Bore TCP fallback
 if [ ! -x "$RUNTIME_DIR/bore" ]; then
   BORE_TAG=$(curl -fsSLI --max-time 15 -o /dev/null -w '%{url_effective}' https://github.com/ekzhang/bore/releases/latest 2>/dev/null | sed 's|.*/||' || true)
   if [ -n "$BORE_TAG" ] && [[ "$BORE_TAG" == v* ]]; then
@@ -173,7 +271,7 @@ if [ -x "$RUNTIME_DIR/bore" ]; then
   for i in $(seq 1 15); do
     BORE_PORT=$(grep -oE 'bore\.pub:[0-9]+' "$RUNTIME_DIR/bore.log" | head -n1 | cut -d: -f2 || true)
     if [ -n "$BORE_PORT" ] && timeout 4 bash -c "exec 9<>/dev/tcp/bore.pub/${BORE_PORT}" >/dev/null 2>&1; then
-      VLESS_URIS="${VLESS_URIS}vless://${UUID}@bore.pub:${BORE_PORT}?encryption=none&flow=xtls-rprx-vision&security=reality&sni=www.microsoft.com&fp=chrome&pbk=${PUB_KEY}&sid=${SHORT_ID}&type=tcp#GitHub-Codespace-Reality\n"
+      VLESS_URIS="${VLESS_URIS}vless://${UUID}@bore.pub:${BORE_PORT}?encryption=none&flow=xtls-rprx-vision&security=reality&sni=www.microsoft.com&fp=chrome&pbk=${PUB_KEY}&sid=${SHORT_ID}&type=tcp#Codespace-Bore-Reality\n"
       break
     fi
     sleep 1
@@ -185,7 +283,8 @@ EGRESS_IP=$(curl -4 -s --max-time 5 https://ifconfig.me || echo "unknown")
 if [ -n "$VLESS_URIS" ]; then
   echo ""
   echo "============================================================"
-  echo "GitHub Zero-Storage VPN Active (RAM-Only / Verified)"
+  echo "GitHub Zero-Storage Multi-Protocol VPN Active (RAM-Only)"
+  echo "Protocols   : XHTTP, HTTPUpgrade, Reality+Vision, Trojan, WS"
   echo "Egress IPv4 : $EGRESS_IP"
   printf "%b" "$VLESS_URIS"
   echo "============================================================"
