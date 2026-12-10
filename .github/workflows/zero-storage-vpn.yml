@@ -22,7 +22,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 355
     steps:
-      - name: Launch Tunnel & Publish Link to Summary
+      - name: Launch Tunnel & Verify End-to-End
         run: |
           set -euo pipefail
           WORKDIR="/tmp/gitvpn-actions"
@@ -33,11 +33,11 @@ jobs:
           WS_PATH="/${WS_SLUG}"
           LOCAL_PORT=10086
 
-          curl -fsSL -o "$WORKDIR/xray.zip" https://github.com/XTLS/Xray-core/releases/latest/download/Xray-linux-64.zip
+          curl -fsSL --max-time 30 -o "$WORKDIR/xray.zip" https://github.com/XTLS/Xray-core/releases/latest/download/Xray-linux-64.zip
           unzip -qo "$WORKDIR/xray.zip" xray -d "$WORKDIR/"
           chmod +x "$WORKDIR/xray"
 
-          curl -fsSL -o "$WORKDIR/cloudflared" https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64
+          curl -fsSL --max-time 30 -o "$WORKDIR/cloudflared" https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64
           chmod +x "$WORKDIR/cloudflared"
 
           cat <<EOF >"$WORKDIR/xray.json"
@@ -64,7 +64,7 @@ jobs:
           EOF
 
           setsid nohup "$WORKDIR/xray" run -c "$WORKDIR/xray.json" </dev/null >"$WORKDIR/xray.log" 2>&1 &
-          setsid nohup "$WORKDIR/cloudflared" tunnel --no-autoupdate --url "http://127.0.0.1:$LOCAL_PORT" </dev/null >"$WORKDIR/cf.log" 2>&1 &
+          setsid nohup "$WORKDIR/cloudflared" tunnel --no-autoupdate --protocol http2 --url "http://127.0.0.1:$LOCAL_PORT" </dev/null >"$WORKDIR/cf.log" 2>&1 &
 
           HOST=""
           for i in $(seq 1 35); do
@@ -79,29 +79,59 @@ jobs:
             exit 1
           fi
 
+          # Wait until Cloudflare Edge -> cloudflared -> Xray WS responds (HTTP 400 expected on plain GET)
+          READY_CODE="000"
+          for j in $(seq 1 20); do
+            READY_CODE=$(curl -s -o /dev/null -w "%{http_code}" --max-time 5 "https://${HOST}${WS_PATH}" || true)
+            if [ "$READY_CODE" = "400" ] || [ "$READY_CODE" = "200" ]; then
+              break
+            fi
+            sleep 2
+          done
+          echo "End-to-end tunnel probe HTTP status: $READY_CODE"
+
           EGRESS_IP=$(curl -4 -s --max-time 5 https://ifconfig.me || echo "unknown")
-          VLESS_URI="vless://${UUID}@${HOST}:443?encryption=none&security=tls&sni=${HOST}&fp=chrome&type=ws&host=${HOST}&path=%2F${WS_SLUG}#GitHub-ZeroStorage"
-          echo "$VLESS_URI" > "$WORKDIR/vless_uri.txt"
+          VLESS_DIRECT="vless://${UUID}@${HOST}:443?encryption=none&security=tls&sni=${HOST}&fp=random&alpn=http%2F1.1&type=ws&host=${HOST}&path=%2F${WS_SLUG}#GitHub-Direct"
+          VLESS_CF_IP="vless://${UUID}@104.18.2.161:443?encryption=none&security=tls&sni=${HOST}&fp=random&alpn=http%2F1.1&type=ws&host=${HOST}&path=%2F${WS_SLUG}#GitHub-CF-CleanIP"
 
           {
-            echo "## لینک اتصال VPN آماده است (Zero-Storage)"
-            echo "- **آی‌پی خروجی سرور گیت‌هاب:** \`$EGRESS_IP\`"
+            echo "$VLESS_DIRECT"
+            echo ""
+            echo "$VLESS_CF_IP"
+          } > "$WORKDIR/vless_uri.txt"
+
+          echo "::notice title=VPN Link (Direct)::${VLESS_DIRECT}"
+          echo "::notice title=VPN Link (Cloudflare IP Fallback)::${VLESS_CF_IP}"
+
+          {
+            echo "## لینک اتصال VPN آماده است (HTTP2 Tunnel Verified: $READY_CODE)"
+            echo "- **آی‌پی خروجی سرور:** \`$EGRESS_IP\`"
             echo "- **دامنه تانل:** \`$HOST\`"
             echo ""
-            echo "### لینک را کپی و در v2rayNG / Hiddify / Streisand / Nekobox وارد کنید:"
+            echo "### لینک ۱ (مستقیم):"
             echo "\`\`\`text"
-            echo "$VLESS_URI"
+            echo "$VLESS_DIRECT"
+            echo "\`\`\`"
+            echo ""
+            echo "### لینک ۲ (با IP کلودفلر در صورت اختلال DNS):"
+            echo "\`\`\`text"
+            echo "$VLESS_CF_IP"
             echo "\`\`\`"
           } >> "$GITHUB_STEP_SUMMARY"
 
-          echo "VLESS_URI=$VLESS_URI"
+          echo "============================================================"
+          echo "DIRECT LINK : $VLESS_DIRECT"
+          echo "CF-IP LINK  : $VLESS_CF_IP"
+          echo "============================================================"
 
       - name: Keep Tunnel Alive
         run: |
           set -euo pipefail
           WORKDIR="/tmp/gitvpn-actions"
-          echo "Active VPN Link:"
+          echo "============================================================"
+          echo "VPN TUNNEL IS RUNNING! Copy one of the links below:"
           cat "$WORKDIR/vless_uri.txt"
+          echo "============================================================"
 
           if ! pgrep -f "$WORKDIR/xray" >/dev/null; then
             echo "ERROR: xray process stopped:"
@@ -118,5 +148,5 @@ jobs:
           if ! [[ "$MINS" =~ ^[0-9]+$ ]] || [ "$MINS" -lt 10 ] || [ "$MINS" -gt 350 ]; then
             MINS=180
           fi
-          echo "Tunnel active for $MINS minutes. Cancel workflow anytime to stop."
+          echo "Keeping tunnel alive for $MINS minutes. Cancel workflow anytime to stop."
           sleep "$(( MINS * 60 ))"

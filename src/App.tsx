@@ -1,8 +1,7 @@
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useState } from 'react';
 import { Check, Copy, RefreshCw } from 'lucide-react';
 import { QrCodeBox } from './components/QrCodeBox';
 import type { RuntimeTunnelStatus } from './types/vpn';
-import { generateCryptoBundle } from './utils/crypto';
 
 export default function App() {
   const [runtimeTunnel, setRuntimeTunnel] = useState<RuntimeTunnelStatus | null>(
@@ -10,7 +9,6 @@ export default function App() {
   );
   const [checking, setChecking] = useState<boolean>(true);
   const [copied, setCopied] = useState<boolean>(false);
-  const [fallbackKeys, setFallbackKeys] = useState(() => generateCryptoBundle());
 
   const loadTunnel = useCallback(async () => {
     setChecking(true);
@@ -39,27 +37,10 @@ export default function App() {
     loadTunnel();
   }, [loadTunnel]);
 
-  const vpnLink = useMemo(() => {
-    if (runtimeTunnel?.active && runtimeTunnel.vlessUri) {
-      return runtimeTunnel.vlessUri;
-    }
-    const host =
-      typeof window !== 'undefined' && window.location.hostname
-        ? window.location.hostname
-        : 'localhost';
-    const params = new URLSearchParams({
-      encryption: 'none',
-      security: 'tls',
-      sni: host,
-      fp: 'chrome',
-      type: 'ws',
-      host,
-      path: fallbackKeys.wsPath,
-    });
-    return `vless://${fallbackKeys.vlessUuid}@${host}:443?${params.toString()}#GitHub-VPN`;
-  }, [runtimeTunnel, fallbackKeys]);
+  const vpnLink = runtimeTunnel?.active ? runtimeTunnel.vlessUri : '';
 
   const handleCopy = async () => {
+    if (!vpnLink) return;
     try {
       await navigator.clipboard.writeText(vpnLink);
       setCopied(true);
@@ -67,11 +48,6 @@ export default function App() {
     } catch {
       // Clipboard fallback ignored
     }
-  };
-
-  const handleRefresh = () => {
-    setFallbackKeys(generateCryptoBundle());
-    loadTunnel();
   };
 
   return (
@@ -82,7 +58,7 @@ export default function App() {
           <div className="flex items-center gap-2">
             <button
               type="button"
-              onClick={handleRefresh}
+              onClick={loadTunnel}
               disabled={checking}
               className="inline-flex items-center gap-1.5 whitespace-nowrap border border-slate-200 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 transition-colors hover:bg-slate-50 cursor-pointer disabled:opacity-60"
             >
@@ -91,36 +67,49 @@ export default function App() {
               />
               <span>بروزرسانی</span>
             </button>
-            <button
-              type="button"
-              onClick={handleCopy}
-              className="inline-flex items-center gap-1.5 whitespace-nowrap bg-blue-600 px-4 py-1.5 text-xs font-semibold text-white transition-colors hover:bg-blue-700 cursor-pointer"
-            >
-              {copied ? (
-                <>
-                  <Check className="h-3.5 w-3.5" />
-                  <span>کپی شد</span>
-                </>
-              ) : (
-                <>
-                  <Copy className="h-3.5 w-3.5" />
-                  <span>کپی لینک</span>
-                </>
-              )}
-            </button>
+            {vpnLink && (
+              <button
+                type="button"
+                onClick={handleCopy}
+                className="inline-flex items-center gap-1.5 whitespace-nowrap bg-blue-600 px-4 py-1.5 text-xs font-semibold text-white transition-colors hover:bg-blue-700 cursor-pointer"
+              >
+                {copied ? (
+                  <>
+                    <Check className="h-3.5 w-3.5" />
+                    <span>کپی شد</span>
+                  </>
+                ) : (
+                  <>
+                    <Copy className="h-3.5 w-3.5" />
+                    <span>کپی لینک</span>
+                  </>
+                )}
+              </button>
+            )}
           </div>
         </div>
 
-        <pre
-          dir="ltr"
-          className="code-scroll mb-6 overflow-x-auto border border-slate-200 bg-[#0b1120] p-4 font-mono text-xs leading-relaxed text-emerald-300 break-all whitespace-pre-wrap select-all"
-        >
-          {vpnLink}
-        </pre>
+        {vpnLink ? (
+          <>
+            <pre
+              dir="ltr"
+              className="code-scroll mb-6 overflow-x-auto border border-slate-200 bg-[#0b1120] p-4 font-mono text-xs leading-relaxed text-emerald-300 break-all whitespace-pre-wrap select-all"
+            >
+              {vpnLink}
+            </pre>
 
-        <div className="flex justify-center">
-          <QrCodeBox value={vpnLink} label="کد QR اتصال VPN" />
-        </div>
+            <div className="flex justify-center">
+              <QrCodeBox value={vpnLink} label="کد QR اتصال VPN" />
+            </div>
+          </>
+        ) : (
+          <div className="border border-slate-200 bg-slate-50 p-5 text-sm leading-relaxed text-slate-700">
+            در این صفحه هیچ تونل زنده‌ای اجرا نشده است. لینک واقعی VPN پس از اجرای پروژه در{' '}
+            <strong className="font-semibold text-slate-900">GitHub Codespaces</strong> یا در لاگ مرحله{' '}
+            <span className="font-mono text-xs">Keep Tunnel Alive</span> در تب{' '}
+            <strong className="font-semibold text-slate-900">GitHub Actions</strong> ساخته می‌شود.
+          </div>
+        )}
       </main>
     </div>
   );

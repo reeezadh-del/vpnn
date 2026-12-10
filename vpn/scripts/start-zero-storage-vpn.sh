@@ -9,7 +9,6 @@ if ! command -v unzip >/dev/null 2>&1; then
   sudo apt-get update -qq && sudo apt-get install -y -qq unzip >/dev/null
 fi
 
-# Generate fresh ephemeral credentials in /tmp (never stored in Git)
 UUID=$(cat /proc/sys/kernel/random/uuid)
 WS_SLUG="ws-$(head -c 6 /dev/urandom | od -An -tx1 | tr -d ' \n')"
 WS_PATH="/${WS_SLUG}"
@@ -55,10 +54,10 @@ pkill -f "$RUNTIME_DIR/xray" >/dev/null 2>&1 || true
 pkill -f "$RUNTIME_DIR/cloudflared" >/dev/null 2>&1 || true
 
 nohup "$RUNTIME_DIR/xray" run -c "$RUNTIME_DIR/xray.json" >"$RUNTIME_DIR/xray.log" 2>&1 &
-nohup "$RUNTIME_DIR/cloudflared" tunnel --no-autoupdate --url "http://127.0.0.1:$LOCAL_PORT" >"$RUNTIME_DIR/cf.log" 2>&1 &
+nohup "$RUNTIME_DIR/cloudflared" tunnel --no-autoupdate --protocol http2 --url "http://127.0.0.1:$LOCAL_PORT" >"$RUNTIME_DIR/cf.log" 2>&1 &
 
 HOST=""
-for i in $(seq 1 30); do
+for i in $(seq 1 35); do
   HOST=$(grep -oE 'https://[a-zA-Z0-9-]+\.trycloudflare\.com' "$RUNTIME_DIR/cf.log" | head -n1 | sed 's|https://||' || true)
   [ -n "$HOST" ] && break
   sleep 1
@@ -67,7 +66,15 @@ done
 EGRESS_IP=$(curl -4 -s --max-time 5 https://ifconfig.me || echo "unknown")
 
 if [ -n "$HOST" ]; then
-  VLESS_URI="vless://${UUID}@${HOST}:443?encryption=none&security=tls&sni=${HOST}&fp=chrome&type=ws&host=${HOST}&path=%2F${WS_SLUG}#GitHub-Codespace"
+  for j in $(seq 1 15); do
+    CODE=$(curl -s -o /dev/null -w "%{http_code}" --max-time 5 "https://${HOST}${WS_PATH}" || true)
+    if [ "$CODE" = "400" ] || [ "$CODE" = "200" ]; then
+      break
+    fi
+    sleep 2
+  done
+
+  VLESS_URI="vless://${UUID}@${HOST}:443?encryption=none&security=tls&sni=${HOST}&fp=random&alpn=http%2F1.1&type=ws&host=${HOST}&path=%2F${WS_SLUG}#GitHub-Codespace"
 
   mkdir -p public
   cat <<JSON > public/runtime-tunnel.json
