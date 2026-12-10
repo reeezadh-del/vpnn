@@ -18,11 +18,11 @@ concurrency:
 
 jobs:
   ephemeral-vpn:
-    name: Ephemeral Xray + Cloudflare Tunnel
+    name: Ephemeral Xray Multi-Tunnel
     runs-on: ubuntu-latest
     timeout-minutes: 355
     steps:
-      - name: Launch Tunnel & Verify End-to-End
+      - name: Launch Xray & Multi-Tunnel (Bore + Localhost.run + Cloudflare)
         run: |
           set -euo pipefail
           WORKDIR="/tmp/gitvpn-actions"
@@ -31,14 +31,19 @@ jobs:
           UUID=$(cat /proc/sys/kernel/random/uuid)
           WS_SLUG="ws-$(head -c 6 /dev/urandom | od -An -tx1 | tr -d ' \n')"
           WS_PATH="/${WS_SLUG}"
-          LOCAL_PORT=10086
+          SHORT_ID="$(head -c 4 /dev/urandom | od -An -tx1 | tr -d ' \n')"
+          WS_PORT=10086
+          REALITY_PORT=10443
 
+          # 1. Install Xray-core
           curl -fsSL --max-time 30 -o "$WORKDIR/xray.zip" https://github.com/XTLS/Xray-core/releases/latest/download/Xray-linux-64.zip
           unzip -qo "$WORKDIR/xray.zip" xray -d "$WORKDIR/"
           chmod +x "$WORKDIR/xray"
 
-          curl -fsSL --max-time 30 -o "$WORKDIR/cloudflared" https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64
-          chmod +x "$WORKDIR/cloudflared"
+          # Generate real X25519 Reality keypair in RAM
+          KEYS=$("$WORKDIR/xray" x25519)
+          PRIV_KEY=$(echo "$KEYS" | sed -n '1s/.*: *//p' | tr -d '[:space:]')
+          PUB_KEY=$(echo "$KEYS" | sed -n '2s/.*: *//p' | tr -d '[:space:]')
 
           cat <<EOF >"$WORKDIR/xray.json"
           {
@@ -46,16 +51,37 @@ jobs:
             "inbounds": [
               {
                 "listen": "127.0.0.1",
-                "port": $LOCAL_PORT,
+                "port": $WS_PORT,
                 "protocol": "vless",
                 "settings": {
-                  "clients": [{ "id": "$UUID", "email": "ephemeral-user" }],
+                  "clients": [{ "id": "$UUID", "email": "ws-user" }],
                   "decryption": "none"
                 },
                 "streamSettings": {
                   "network": "ws",
                   "security": "none",
                   "wsSettings": { "path": "$WS_PATH" }
+                }
+              },
+              {
+                "listen": "127.0.0.1",
+                "port": $REALITY_PORT,
+                "protocol": "vless",
+                "settings": {
+                  "clients": [{ "id": "$UUID", "flow": "xtls-rprx-vision", "email": "reality-user" }],
+                  "decryption": "none"
+                },
+                "streamSettings": {
+                  "network": "tcp",
+                  "security": "reality",
+                  "realitySettings": {
+                    "show": false,
+                    "dest": "www.microsoft.com:443",
+                    "xver": 0,
+                    "serverNames": ["www.microsoft.com"],
+                    "privateKey": "$PRIV_KEY",
+                    "shortIds": ["$SHORT_ID"]
+                  }
                 }
               }
             ],
@@ -64,64 +90,93 @@ jobs:
           EOF
 
           setsid nohup "$WORKDIR/xray" run -c "$WORKDIR/xray.json" </dev/null >"$WORKDIR/xray.log" 2>&1 &
-          setsid nohup "$WORKDIR/cloudflared" tunnel --no-autoupdate --protocol http2 --url "http://127.0.0.1:$LOCAL_PORT" </dev/null >"$WORKDIR/cf.log" 2>&1 &
+          sleep 1
 
-          HOST=""
-          for i in $(seq 1 35); do
-            HOST=$(grep -oE 'https://[a-zA-Z0-9-]+\.trycloudflare\.com' "$WORKDIR/cf.log" | head -n1 | sed 's|https://||' || true)
-            [ -n "$HOST" ] && break
+          LINKS=""
+
+          # 2. Try bore.pub TCP Tunnel (VLESS + Reality — immune to Cloudflare 429)
+          BORE_URL=$(curl -fsSL --max-time 15 https://api.github.com/repos/ekzhang/bore/releases/latest \
+            | grep -oE 'https://[^"]+x86_64-unknown-linux-musl\.tar\.gz' | head -n1 || true)
+          if [ -n "$BORE_URL" ]; then
+            curl -fsSL --max-time 25 -o "$WORKDIR/bore.tar.gz" "$BORE_URL" || true
+            if [ -f "$WORKDIR/bore.tar.gz" ]; then
+              tar -xzf "$WORKDIR/bore.tar.gz" -C "$WORKDIR/" bore || true
+              chmod +x "$WORKDIR/bore" || true
+              setsid nohup "$WORKDIR/bore" local "$REALITY_PORT" --to bore.pub </dev/null >"$WORKDIR/bore.log" 2>&1 &
+              BORE_PORT=""
+              for i in $(seq 1 15); do
+                BORE_PORT=$(grep -oE 'bore\.pub:[0-9]+' "$WORKDIR/bore.log" | head -n1 | cut -d: -f2 || true)
+                [ -n "$BORE_PORT" ] && break
+                sleep 1
+              done
+              if [ -n "$BORE_PORT" ]; then
+                URI_BORE="vless://${UUID}@bore.pub:${BORE_PORT}?encryption=none&flow=xtls-rprx-vision&security=reality&sni=www.microsoft.com&fp=chrome&pbk=${PUB_KEY}&sid=${SHORT_ID}&type=tcp#GitHub-Reality-Bore"
+                LINKS="${LINKS}${URI_BORE}\n"
+                echo "::notice title=VPN Link (VLESS Reality via Bore)::${URI_BORE}"
+              fi
+            fi
+          fi
+
+          # 3. Try localhost.run SSH Tunnel (VLESS + WS + TLS on 443)
+          setsid nohup ssh -T -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o ServerAliveInterval=30 -o ConnectTimeout=10 -R 80:127.0.0.1:"$WS_PORT" nokey@localhost.run </dev/null >"$WORKDIR/lhr.log" 2>&1 &
+          LHR_HOST=""
+          for i in $(seq 1 18); do
+            LHR_HOST=$(grep -oE '[a-zA-Z0-9-]+\.lhr\.life' "$WORKDIR/lhr.log" | head -n1 || true)
+            [ -n "$LHR_HOST" ] && break
             sleep 1
           done
+          if [ -n "$LHR_HOST" ]; then
+            URI_LHR="vless://${UUID}@${LHR_HOST}:443?encryption=none&security=tls&sni=${LHR_HOST}&fp=chrome&alpn=http%2F1.1&type=ws&host=${LHR_HOST}&path=%2F${WS_SLUG}#GitHub-WS-LHR"
+            LINKS="${LINKS}${URI_LHR}\n"
+            echo "::notice title=VPN Link (VLESS WS TLS via LHR)::${URI_LHR}"
+          fi
 
-          if [ -z "$HOST" ]; then
-            echo "Failed to acquire Cloudflare quick tunnel URL."
-            cat "$WORKDIR/cf.log"
+          # 4. Try Cloudflare Quick Tunnel (optional fallback, non-fatal on 429)
+          curl -fsSL --max-time 20 -o "$WORKDIR/cloudflared" https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64 || true
+          if [ -f "$WORKDIR/cloudflared" ]; then
+            chmod +x "$WORKDIR/cloudflared"
+            setsid nohup "$WORKDIR/cloudflared" tunnel --no-autoupdate --protocol http2 --url "http://127.0.0.1:$WS_PORT" </dev/null >"$WORKDIR/cf.log" 2>&1 &
+            CF_HOST=""
+            for i in $(seq 1 12); do
+              CF_HOST=$(grep -oE 'https://[a-zA-Z0-9-]+\.trycloudflare\.com' "$WORKDIR/cf.log" | head -n1 | sed 's|https://||' || true)
+              [ -n "$CF_HOST" ] && break
+              if grep -q "429" "$WORKDIR/cf.log" 2>/dev/null; then
+                echo "Cloudflare returned 429 rate-limit; using active alternative tunnels."
+                break
+              fi
+              sleep 1
+            done
+            if [ -n "$CF_HOST" ]; then
+              URI_CF="vless://${UUID}@${CF_HOST}:443?encryption=none&security=tls&sni=${CF_HOST}&fp=random&alpn=http%2F1.1&type=ws&host=${CF_HOST}&path=%2F${WS_SLUG}#GitHub-Cloudflare"
+              LINKS="${LINKS}${URI_CF}\n"
+              echo "::notice title=VPN Link (Cloudflare)::${URI_CF}"
+            fi
+          fi
+
+          if [ -z "$LINKS" ]; then
+            echo "All tunnel providers failed!"
+            cat "$WORKDIR/bore.log" 2>/dev/null || true
+            cat "$WORKDIR/lhr.log" 2>/dev/null || true
+            cat "$WORKDIR/cf.log" 2>/dev/null || true
             exit 1
           fi
 
-          # Wait until Cloudflare Edge -> cloudflared -> Xray WS responds (HTTP 400 expected on plain GET)
-          READY_CODE="000"
-          for j in $(seq 1 20); do
-            READY_CODE=$(curl -s -o /dev/null -w "%{http_code}" --max-time 5 "https://${HOST}${WS_PATH}" || true)
-            if [ "$READY_CODE" = "400" ] || [ "$READY_CODE" = "200" ]; then
-              break
-            fi
-            sleep 2
-          done
-          echo "End-to-end tunnel probe HTTP status: $READY_CODE"
-
           EGRESS_IP=$(curl -4 -s --max-time 5 https://ifconfig.me || echo "unknown")
-          VLESS_DIRECT="vless://${UUID}@${HOST}:443?encryption=none&security=tls&sni=${HOST}&fp=random&alpn=http%2F1.1&type=ws&host=${HOST}&path=%2F${WS_SLUG}#GitHub-Direct"
-          VLESS_CF_IP="vless://${UUID}@104.18.2.161:443?encryption=none&security=tls&sni=${HOST}&fp=random&alpn=http%2F1.1&type=ws&host=${HOST}&path=%2F${WS_SLUG}#GitHub-CF-CleanIP"
+          printf "%b" "$LINKS" > "$WORKDIR/vless_uri.txt"
 
           {
-            echo "$VLESS_DIRECT"
+            echo "## لینک‌های اتصال VPN آماده است (Zero-Storage)"
+            echo "- **آی‌پی خروجی سرور گیت‌هاب:** \`$EGRESS_IP\`"
             echo ""
-            echo "$VLESS_CF_IP"
-          } > "$WORKDIR/vless_uri.txt"
-
-          echo "::notice title=VPN Link (Direct)::${VLESS_DIRECT}"
-          echo "::notice title=VPN Link (Cloudflare IP Fallback)::${VLESS_CF_IP}"
-
-          {
-            echo "## لینک اتصال VPN آماده است (HTTP2 Tunnel Verified: $READY_CODE)"
-            echo "- **آی‌پی خروجی سرور:** \`$EGRESS_IP\`"
-            echo "- **دامنه تانل:** \`$HOST\`"
-            echo ""
-            echo "### لینک ۱ (مستقیم):"
+            echo "### یکی از لینک‌های زیر را کپی و در v2rayNG / Hiddify / Streisand / V2Box وارد کنید:"
             echo "\`\`\`text"
-            echo "$VLESS_DIRECT"
-            echo "\`\`\`"
-            echo ""
-            echo "### لینک ۲ (با IP کلودفلر در صورت اختلال DNS):"
-            echo "\`\`\`text"
-            echo "$VLESS_CF_IP"
+            cat "$WORKDIR/vless_uri.txt"
             echo "\`\`\`"
           } >> "$GITHUB_STEP_SUMMARY"
 
           echo "============================================================"
-          echo "DIRECT LINK : $VLESS_DIRECT"
-          echo "CF-IP LINK  : $VLESS_CF_IP"
+          echo "Egress IP: $EGRESS_IP"
+          cat "$WORKDIR/vless_uri.txt"
           echo "============================================================"
 
       - name: Keep Tunnel Alive
@@ -129,18 +184,13 @@ jobs:
           set -euo pipefail
           WORKDIR="/tmp/gitvpn-actions"
           echo "============================================================"
-          echo "VPN TUNNEL IS RUNNING! Copy one of the links below:"
+          echo "ACTIVE VPN LINKS (Copy one into v2rayNG / Hiddify / Streisand):"
           cat "$WORKDIR/vless_uri.txt"
           echo "============================================================"
 
           if ! pgrep -f "$WORKDIR/xray" >/dev/null; then
-            echo "ERROR: xray process stopped:"
+            echo "ERROR: xray stopped:"
             cat "$WORKDIR/xray.log"
-            exit 1
-          fi
-          if ! pgrep -f "$WORKDIR/cloudflared" >/dev/null; then
-            echo "ERROR: cloudflared process stopped:"
-            cat "$WORKDIR/cf.log"
             exit 1
           fi
 
