@@ -1,116 +1,222 @@
 import { useCallback, useEffect, useState } from 'react';
-import { Check, Copy, RefreshCw } from 'lucide-react';
-import { QrCodeBox } from './components/QrCodeBox';
-import type { RuntimeTunnelStatus } from './types/vpn';
+
+type VpnStatus = 'checking' | 'connected' | 'disconnected';
+
+interface CountryApiResponse {
+  ip?: string;
+  country?: string;
+}
+
+interface IpInfo {
+  ip: string | null;
+  country: string | null;
+}
+
+const LAST_IP_STORAGE_KEY = 'dh-last-vpn-ip';
+
+async function probeEndpoint(url: string, timeoutMs = 4000): Promise<boolean> {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    await fetch(url, {
+      mode: 'no-cors',
+      cache: 'no-store',
+      signal: controller.signal,
+    });
+    return true;
+  } catch {
+    return false;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function detectIpInfo(timeoutMs = 4000): Promise<IpInfo> {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    const res = await fetch(`https://api.country.is/?t=${Date.now()}`, {
+      cache: 'no-store',
+      signal: controller.signal,
+    });
+    if (!res.ok) return { ip: null, country: null };
+    const data = (await res.json()) as CountryApiResponse;
+    return {
+      ip: data.ip ? data.ip.trim() : null,
+      country: data.country ? data.country.toUpperCase() : null,
+    };
+  } catch {
+    return { ip: null, country: null };
+  } finally {
+    clearTimeout(timer);
+  }
+}
 
 export default function App() {
-  const [runtimeTunnel, setRuntimeTunnel] = useState<RuntimeTunnelStatus | null>(
-    null
-  );
-  const [checking, setChecking] = useState<boolean>(true);
-  const [copied, setCopied] = useState<boolean>(false);
-
-  const loadTunnel = useCallback(async () => {
-    setChecking(true);
+  const [status, setStatus] = useState<VpnStatus>('checking');
+  const [currentIp, setCurrentIp] = useState<string | null>(null);
+  const [country, setCountry] = useState<string | null>(null);
+  const [previousIp, setPreviousIp] = useState<string | null>(() => {
     try {
-      const res = await fetch(`/runtime-tunnel.json?t=${Date.now()}`, {
-        cache: 'no-store',
-      });
-      if (!res.ok) {
-        setRuntimeTunnel(null);
-        return;
-      }
-      const data = (await res.json()) as RuntimeTunnelStatus;
-      if (data && data.active && data.vlessUri) {
-        setRuntimeTunnel(data);
-      } else {
-        setRuntimeTunnel(null);
-      }
+      return localStorage.getItem(LAST_IP_STORAGE_KEY);
     } catch {
-      setRuntimeTunnel(null);
-    } finally {
-      setChecking(false);
+      return null;
     }
+  });
+
+  const checkConnection = useCallback(async () => {
+    if (typeof navigator !== 'undefined' && !navigator.onLine) {
+      setStatus('disconnected');
+      setCurrentIp(null);
+      setCountry(null);
+      return;
+    }
+
+    const [ipInfo, reachYoutube, reachTelegram] = await Promise.all([
+      detectIpInfo(4000),
+      probeEndpoint(`https://www.youtube.com/favicon.ico?t=${Date.now()}`, 4000),
+      probeEndpoint(`https://t.me/favicon.ico?t=${Date.now()}`, 4000),
+    ]);
+
+    setCountry(ipInfo.country);
+
+    if (ipInfo.country === 'IR') {
+      setStatus('disconnected');
+      setCurrentIp(null);
+      return;
+    }
+
+    const connected =
+      (Boolean(ipInfo.country) && reachYoutube) ||
+      (reachYoutube && reachTelegram);
+
+    if (connected) {
+      setStatus('connected');
+      if (ipInfo.ip) {
+        setCurrentIp(ipInfo.ip);
+        setPreviousIp(ipInfo.ip);
+        try {
+          localStorage.setItem(LAST_IP_STORAGE_KEY, ipInfo.ip);
+        } catch {
+          // Ignore storage error
+        }
+      }
+      return;
+    }
+
+    setStatus('disconnected');
+    setCurrentIp(null);
   }, []);
 
   useEffect(() => {
-    loadTunnel();
-  }, [loadTunnel]);
+    checkConnection();
+    const interval = setInterval(checkConnection, 15000);
+    const handleOnlineChange = () => {
+      checkConnection();
+    };
 
-  const vpnLink = runtimeTunnel?.active ? runtimeTunnel.vlessUri : '';
+    window.addEventListener('online', handleOnlineChange);
+    window.addEventListener('offline', handleOnlineChange);
+    window.addEventListener('focus', handleOnlineChange);
 
-  const handleCopy = async () => {
-    if (!vpnLink) return;
-    try {
-      await navigator.clipboard.writeText(vpnLink);
-      setCopied(true);
-      setTimeout(() => setCopied(false), 1800);
-    } catch {
-      // Clipboard fallback ignored
-    }
-  };
+    return () => {
+      clearInterval(interval);
+      window.removeEventListener('online', handleOnlineChange);
+      window.removeEventListener('offline', handleOnlineChange);
+      window.removeEventListener('focus', handleOnlineChange);
+    };
+  }, [checkConnection]);
 
   return (
-    <div className="flex min-h-screen flex-col items-center justify-center bg-slate-50 px-4 py-10 text-slate-900">
-      <main className="w-full max-w-2xl border border-slate-200 bg-white p-6 sm:p-8">
-        <div className="mb-5 flex flex-wrap items-center justify-between gap-3 border-b border-slate-100 pb-4">
-          <h1 className="text-lg font-bold text-slate-900">لینک اتصال VPN</h1>
-          <div className="flex items-center gap-2">
-            <button
-              type="button"
-              onClick={loadTunnel}
-              disabled={checking}
-              className="inline-flex items-center gap-1.5 whitespace-nowrap border border-slate-200 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 transition-colors hover:bg-slate-50 cursor-pointer disabled:opacity-60"
-            >
-              <RefreshCw
-                className={`h-3.5 w-3.5 ${checking ? 'animate-spin' : ''}`}
-              />
-              <span>بروزرسانی</span>
-            </button>
-            {vpnLink && (
-              <button
-                type="button"
-                onClick={handleCopy}
-                className="inline-flex items-center gap-1.5 whitespace-nowrap bg-blue-600 px-4 py-1.5 text-xs font-semibold text-white transition-colors hover:bg-blue-700 cursor-pointer"
-              >
-                {copied ? (
-                  <>
-                    <Check className="h-3.5 w-3.5" />
-                    <span>کپی شد</span>
-                  </>
-                ) : (
-                  <>
-                    <Copy className="h-3.5 w-3.5" />
-                    <span>کپی لینک</span>
-                  </>
-                )}
-              </button>
+    <main
+      aria-label="dh"
+      className="flex min-h-screen items-center justify-center bg-slate-50 p-6 select-none"
+    >
+      <div className="flex flex-col items-center gap-5">
+        <svg
+          width="112"
+          height="112"
+          viewBox="0 0 112 112"
+          fill="none"
+          xmlns="http://www.w3.org/2000/svg"
+          role="img"
+          aria-label="dh logo"
+        >
+          <rect
+            x="4"
+            y="4"
+            width="104"
+            height="104"
+            rx="24"
+            fill="#0F172A"
+          />
+          <path
+            d="M46 28V76M46 58C46 50.268 39.732 44 32 44C24.268 44 18 50.268 18 58C18 65.732 24.268 72 32 72C39.732 72 46 65.732 46 58Z"
+            stroke="#FFFFFF"
+            strokeWidth="7.5"
+            strokeLinecap="round"
+            strokeLinejoin="round"
+          />
+          <path
+            d="M64 28V76M64 56C64 49.373 69.373 44 76 44C82.627 44 88 49.373 88 56V76"
+            stroke="#38BDF8"
+            strokeWidth="7.5"
+            strokeLinecap="round"
+            strokeLinejoin="round"
+          />
+        </svg>
+
+        <div className="flex flex-col items-center gap-1.5">
+          <button
+            type="button"
+            onClick={() => {
+              setStatus('checking');
+              checkConnection();
+            }}
+            className="inline-flex items-center gap-2.5 px-3 py-1.5 text-xs font-medium text-slate-700 transition-colors hover:text-slate-950 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-slate-900 cursor-pointer"
+            aria-live="polite"
+          >
+            {status === 'connected' && (
+              <>
+                <span className="relative flex h-3 w-3 items-center justify-center">
+                  <span className="absolute inline-flex h-full w-full animate-ping rounded-full bg-emerald-400 opacity-75" />
+                  <span className="relative inline-flex h-2.5 w-2.5 rounded-full bg-emerald-500" />
+                </span>
+                <span className="text-emerald-700">
+                  متصل{country ? ` · ${country}` : ''}
+                </span>
+              </>
             )}
-          </div>
-        </div>
 
-        {vpnLink ? (
-          <>
-            <pre
+            {status === 'disconnected' && (
+              <>
+                <span className="inline-flex h-2.5 w-2.5 rounded-full bg-red-600" />
+                <span className="text-red-700">متصل نیست</span>
+              </>
+            )}
+
+            {status === 'checking' && (
+              <>
+                <span className="inline-flex h-2.5 w-2.5 animate-pulse rounded-full bg-slate-400" />
+                <span className="text-slate-500">در حال بررسی...</span>
+              </>
+            )}
+          </button>
+
+          {(currentIp || previousIp) && (
+            <div
               dir="ltr"
-              className="code-scroll mb-6 overflow-x-auto border border-slate-200 bg-[#0b1120] p-4 font-mono text-xs leading-relaxed text-emerald-300 break-all whitespace-pre-wrap select-all"
+              className="font-mono text-[11px] text-slate-500 tabular-nums"
             >
-              {vpnLink}
-            </pre>
-
-            <div className="flex justify-center">
-              <QrCodeBox value={vpnLink} label="کد QR اتصال VPN" />
+              {status === 'connected' && currentIp
+                ? currentIp
+                : previousIp
+                  ? `Last IP: ${previousIp}`
+                  : ''}
             </div>
-          </>
-        ) : (
-          <div className="border border-slate-200 bg-slate-50 p-5 text-sm leading-relaxed text-slate-700">
-            در این صفحه هیچ تونل زنده‌ای اجرا نشده است. لینک واقعی VPN پس از اجرای پروژه در{' '}
-            <strong className="font-semibold text-slate-900">GitHub Codespaces</strong> یا در لاگ مرحله{' '}
-            <span className="font-mono text-xs">Keep Tunnel Alive</span> در تب{' '}
-            <strong className="font-semibold text-slate-900">GitHub Actions</strong> ساخته می‌شود.
-          </div>
-        )}
-      </main>
-    </div>
+          )}
+        </div>
+      </div>
+    </main>
   );
 }

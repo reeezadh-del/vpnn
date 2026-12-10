@@ -8,9 +8,13 @@ on:
   workflow_dispatch:
     inputs:
       duration_minutes:
-        description: 'Duration in minutes (10-350)'
+        description: 'Max duration in minutes (10-350)'
         required: true
         default: '180'
+      idle_timeout_minutes:
+        description: 'Auto-stop if no client connects for N minutes (2-60)'
+        required: true
+        default: '5'
 
 concurrency:
   group: zero-storage-vpn-node
@@ -22,11 +26,12 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 355
     steps:
-      - name: Launch Xray & Multi-Tunnel (Bore + Localhost.run + Cloudflare)
+      - name: Launch Xray & Multi-Tunnel (Auto-Stop Ready)
         run: |
           set -euo pipefail
           WORKDIR="/tmp/gitvpn-actions"
           mkdir -p "$WORKDIR"
+          touch "$WORKDIR/access.log"
 
           UUID=$(cat /proc/sys/kernel/random/uuid)
           WS_SLUG="ws-$(head -c 6 /dev/urandom | od -An -tx1 | tr -d ' \n')"
@@ -47,7 +52,10 @@ jobs:
 
           cat <<EOF >"$WORKDIR/xray.json"
           {
-            "log": { "loglevel": "warning" },
+            "log": {
+              "loglevel": "warning",
+              "access": "$WORKDIR/access.log"
+            },
             "inbounds": [
               {
                 "listen": "127.0.0.1",
@@ -94,7 +102,7 @@ jobs:
 
           LINKS=""
 
-          # 2. Try bore.pub TCP Tunnel (VLESS + Reality — immune to Cloudflare 429)
+          # 2. Try bore.pub TCP Tunnel (VLESS + Reality)
           BORE_URL=$(curl -fsSL --max-time 15 https://api.github.com/repos/ekzhang/bore/releases/latest \
             | grep -oE 'https://[^"]+x86_64-unknown-linux-musl\.tar\.gz' | head -n1 || true)
           if [ -n "$BORE_URL" ]; then
@@ -165,7 +173,7 @@ jobs:
           printf "%b" "$LINKS" > "$WORKDIR/vless_uri.txt"
 
           {
-            echo "## لینک‌های اتصال VPN آماده است (Zero-Storage)"
+            echo "## لینک‌های اتصال VPN آماده است (توقف خودکار در صورت عدم اتصال)"
             echo "- **آی‌پی خروجی سرور گیت‌هاب:** \`$EGRESS_IP\`"
             echo ""
             echo "### یکی از لینک‌های زیر را کپی و در v2rayNG / Hiddify / Streisand / V2Box وارد کنید:"
@@ -179,12 +187,12 @@ jobs:
           cat "$WORKDIR/vless_uri.txt"
           echo "============================================================"
 
-      - name: Keep Tunnel Alive
+      - name: Monitor Connections & Auto-Stop When Idle
         run: |
           set -euo pipefail
           WORKDIR="/tmp/gitvpn-actions"
           echo "============================================================"
-          echo "ACTIVE VPN LINKS (Copy one into v2rayNG / Hiddify / Streisand):"
+          echo "ACTIVE VPN LINKS (Auto-stops if nobody connects or after disconnect):"
           cat "$WORKDIR/vless_uri.txt"
           echo "============================================================"
 
@@ -194,9 +202,57 @@ jobs:
             exit 1
           fi
 
-          MINS="${{ inputs.duration_minutes || '180' }}"
-          if ! [[ "$MINS" =~ ^[0-9]+$ ]] || [ "$MINS" -lt 10 ] || [ "$MINS" -gt 350 ]; then
-            MINS=180
+          MAX_MINS="${{ inputs.duration_minutes || '180' }}"
+          if ! [[ "$MAX_MINS" =~ ^[0-9]+$ ]] || [ "$MAX_MINS" -lt 10 ] || [ "$MAX_MINS" -gt 350 ]; then
+            MAX_MINS=180
           fi
-          echo "Keeping tunnel alive for $MINS minutes. Cancel workflow anytime to stop."
-          sleep "$(( MINS * 60 ))"
+
+          IDLE_MINS="${{ inputs.idle_timeout_minutes || '5' }}"
+          if ! [[ "$IDLE_MINS" =~ ^[0-9]+$ ]] || [ "$IDLE_MINS" -lt 2 ] || [ "$IDLE_MINS" -gt 60 ]; then
+            IDLE_MINS=5
+          fi
+
+          MAX_SECS=$(( MAX_MINS * 60 ))
+          IDLE_SECS=$(( IDLE_MINS * 60 ))
+          START_TIME=$(date +%s)
+          LAST_SEEN="$START_TIME"
+          LAST_LOG_MTIME=$(stat -c %Y "$WORKDIR/access.log" 2>/dev/null || echo "$START_TIME")
+
+          echo "Max runtime: ${MAX_MINS}m | Auto-stop after ${IDLE_MINS}m of zero active connections."
+
+          while true; do
+            sleep 20
+            NOW=$(date +%s)
+
+            if ! pgrep -f "$WORKDIR/xray" >/dev/null; then
+              echo "Xray exited unexpectedly."
+              exit 1
+            fi
+
+            ACTIVE_CONNS=$(ss -Htan state established '( sport = :10086 or sport = :10443 )' 2>/dev/null | wc -l | tr -d ' ' || echo 0)
+            CUR_LOG_MTIME=$(stat -c %Y "$WORKDIR/access.log" 2>/dev/null || echo "$LAST_LOG_MTIME")
+
+            if [ "${ACTIVE_CONNS:-0}" -gt 0 ] || [ "$CUR_LOG_MTIME" -gt "$LAST_LOG_MTIME" ]; then
+              LAST_SEEN="$NOW"
+              LAST_LOG_MTIME="$CUR_LOG_MTIME"
+              echo "[$(date -u +%H:%M:%S)] Active client sockets: $ACTIVE_CONNS (keeping runner alive)"
+            else
+              IDLE_FOR=$(( NOW - LAST_SEEN ))
+              echo "[$(date -u +%H:%M:%S)] No active clients (idle ${IDLE_FOR}s / ${IDLE_SECS}s)"
+              if [ "$IDLE_FOR" -ge "$IDLE_SECS" ]; then
+                echo "No clients connected for ${IDLE_MINS} minutes. Shutting down GitHub runner cleanly."
+                pkill -f "$WORKDIR/xray" >/dev/null 2>&1 || true
+                pkill -f "$WORKDIR/bore" >/dev/null 2>&1 || true
+                pkill -f "$WORKDIR/cloudflared" >/dev/null 2>&1 || true
+                exit 0
+              fi
+            fi
+
+            if [ $(( NOW - START_TIME )) -ge "$MAX_SECS" ]; then
+              echo "Reached max duration (${MAX_MINS}m). Shutting down cleanly."
+              pkill -f "$WORKDIR/xray" >/dev/null 2>&1 || true
+              pkill -f "$WORKDIR/bore" >/dev/null 2>&1 || true
+              pkill -f "$WORKDIR/cloudflared" >/dev/null 2>&1 || true
+              exit 0
+            fi
+          done
