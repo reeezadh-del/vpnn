@@ -21,8 +21,14 @@ jobs:
       - name: Workflow Ready Notice
         run: |
           {
-            echo "## Zero-Storage VPN Workflow is Ready"
-            echo "Go to **Actions -> Run Zero-Storage VPN Node -> Run workflow** to launch a live tunnel."
+            echo "## ورک‌فلو آماده اجراست (برای دریافت لینک VPN مراحل زیر را بزنید)"
+            echo ""
+            echo "1. وارد تب **Actions** شوید."
+            echo "2. از لیست ورک‌فلوها روی **Run Zero-Storage VPN Node** بزنید."
+            echo "3. دکمه **Run workflow** را بزنید و حدود ۱۵ ثانیه صبر کنید تا لینک \`vless://\` در بخش **Summary** ظاهر شود."
+            echo ""
+            echo "---"
+            echo "Go to **Actions -> Run Zero-Storage VPN Node -> Run workflow** and wait ~15s for the \`vless://\` link in **Summary**."
           } >> "$GITHUB_STEP_SUMMARY"
 
   ephemeral-vpn:
@@ -31,7 +37,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 355
     steps:
-      - name: Generate Ephemeral Keys & Launch Tunnel (Zero Secrets)
+      - name: Launch Tunnel & Publish Link to Summary
         run: |
           set -euo pipefail
           WORKDIR="/tmp/gitvpn-actions"
@@ -72,8 +78,8 @@ jobs:
           }
           EOF
 
-          nohup "$WORKDIR/xray" run -c "$WORKDIR/xray.json" >"$WORKDIR/xray.log" 2>&1 &
-          nohup "$WORKDIR/cloudflared" tunnel --no-autoupdate --url "http://127.0.0.1:$LOCAL_PORT" >"$WORKDIR/cf.log" 2>&1 &
+          setsid nohup "$WORKDIR/xray" run -c "$WORKDIR/xray.json" </dev/null >"$WORKDIR/xray.log" 2>&1 &
+          setsid nohup "$WORKDIR/cloudflared" tunnel --no-autoupdate --url "http://127.0.0.1:$LOCAL_PORT" </dev/null >"$WORKDIR/cf.log" 2>&1 &
 
           HOST=""
           for i in $(seq 1 30); do
@@ -90,22 +96,31 @@ jobs:
 
           EGRESS_IP=$(curl -4 -s --max-time 5 https://ifconfig.me || echo "unknown")
           VLESS_URI="vless://${UUID}@${HOST}:443?encryption=none&security=tls&sni=${HOST}&fp=chrome&type=ws&host=${HOST}&path=%2F${WS_SLUG}#GitHub-ZeroStorage"
+          echo "$VLESS_URI" > "$WORKDIR/vless_uri.txt"
 
           {
-            echo "## Zero-Storage VPN Node Active"
-            echo "- **Nothing was saved to GitHub.** Keys exist only in runner RAM."
-            echo "- **Runner Egress IPv4:** \`$EGRESS_IP\`"
-            echo "- **Tunnel Host:** \`$HOST\`"
+            echo "## لینک اتصال VPN آماده است (Zero-Storage)"
+            echo "- **آی‌پی خروجی سرور گیت‌هاب:** \`$EGRESS_IP\`"
+            echo "- **دامنه تانل:** \`$HOST\`"
             echo ""
-            echo "### Copy into v2rayNG / Hiddify / Nekobox / Streisand:"
+            echo "### لینک را کپی و در v2rayNG / Hiddify / Streisand / Nekobox وارد کنید:"
             echo "\`\`\`text"
             echo "$VLESS_URI"
             echo "\`\`\`"
           } >> "$GITHUB_STEP_SUMMARY"
 
+          echo "VLESS_URI=$VLESS_URI"
+
+      - name: Keep Tunnel Alive
+        run: |
+          set -euo pipefail
+          WORKDIR="/tmp/gitvpn-actions"
+          echo "Active VPN Link:"
+          cat "$WORKDIR/vless_uri.txt"
+
           MINS="${{ inputs.duration_minutes }}"
           if ! [[ "$MINS" =~ ^[0-9]+$ ]] || [ "$MINS" -lt 10 ] || [ "$MINS" -gt 350 ]; then
             MINS=180
           fi
-          echo "Tunnel active for $MINS minutes."
+          echo "Tunnel active for $MINS minutes. Cancel workflow anytime to stop."
           sleep "$(( MINS * 60 ))"
