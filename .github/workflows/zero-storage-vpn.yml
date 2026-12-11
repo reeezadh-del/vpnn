@@ -63,7 +63,7 @@ jobs:
             pkill -f "serveo\.net" >/dev/null 2>&1 || true
             pkill -f "nokey@localhost\.run" >/dev/null 2>&1 || true
             gh release delete-asset vpn-live sub.txt -y >/dev/null 2>&1 || true
-            gh release edit vpn-live --notes "Tunnel stopped (idle or duration reached)." >/dev/null 2>&1 || true
+            gh release edit vpn-live --notes "سرور به‌صورت خودکار متوقف شد. برای شروع مجدد وارد لینک زیر شوید و **Run workflow** را بزنید: https://github.com/${GH_REPO}/actions/workflows/zero-storage-vpn.yml" >/dev/null 2>&1 || true
             rm -rf "$WORKDIR" >/dev/null 2>&1 || true
           }
           trap cleanup EXIT INT TERM
